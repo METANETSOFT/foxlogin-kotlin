@@ -45,8 +45,39 @@ public data class Session(
 @Serializable
 public data class SignUpResult(val status: String = "verification_sent")
 
+/**
+ * Response of [FoxLoginClient.sendSignInCode] / [FoxLoginClient.startPasswordReset]. Always
+ * `code_sent`.
+ */
+@Serializable
+public data class CodeSentResult(val status: String = "code_sent")
+
 /** Current authentication state, as broadcast by [FoxLoginClient.onChange]. */
 public sealed interface AuthState {
     public data class SignedIn(val user: User) : AuthState
     public data object SignedOut : AuthState
 }
+
+/**
+ * Result of a sign-in step ([FoxLoginClient.signIn], [FoxLoginClient.verifySignUp],
+ * [FoxLoginClient.signInWithCode], [FoxLoginClient.confirmPasswordReset]): either the user signed
+ * in directly, or a second factor ([FoxLoginClient.verifyMfa]) is required to finish. Nothing is
+ * stored for [MfaRequired].
+ */
+public sealed class SignInResult {
+    public data class SignedIn(val user: User) : SignInResult()
+    public data class MfaRequired(val mfaToken: String) : SignInResult()
+}
+
+/** Raw shape of a sign-in-step response: either a full [Session], or `{"status":"mfa_required","mfa_token"}`. */
+@Serializable
+internal data class SignInResponse(
+    val status: String? = null,
+    val user: User? = null,
+    @SerialName("mfa_token") val mfaToken: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("access_token") val accessToken: String? = null,
+    @SerialName("refresh_token") val refreshToken: String? = null,
+    @SerialName("token_type") val tokenType: String? = null,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+)

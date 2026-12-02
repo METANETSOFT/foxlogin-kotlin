@@ -111,7 +111,9 @@ class FoxLoginClientTest {
             server.enqueue(jsonResponse(200, sessionJson()))
 
             val fox = newClient()
-            val signedInUser = fox.signIn(email = "a@b.com", password = "pw")
+            val result = fox.signIn(email = "a@b.com", password = "pw")
+            assertTrue(result is SignInResult.SignedIn)
+            val signedInUser = (result as SignInResult.SignedIn).user
             assertEquals("usr_eu_1", signedInUser.id)
 
             val recorded = server.takeRequest()
@@ -185,5 +187,49 @@ class FoxLoginClientTest {
             assertEquals(60L, error.retryAfter)
             assertEquals(429, error.status)
             assertTrue(error.retryable)
+        }
+
+    @Test
+    fun `passwordless and reset calls hit the right paths and store the session`() =
+        runTest {
+            server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
+            server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at8", refreshToken = "rt8")))
+
+            val fox = newClient(publishableKey = "pk_live_tr_x")
+
+            assertEquals("code_sent", fox.sendSignInCode(email = "a@b.com").status)
+            fox.signInWithCode(email = "a@b.com", code = "123456")
+            assertEquals("at7", fox.getToken())
+
+            assertEquals("code_sent", fox.startPasswordReset(email = "a@b.com").status)
+            fox.confirmPasswordReset(email = "a@b.com", code = "654321", password = "new-password")
+            assertEquals("at8", fox.getToken())
+
+            assertEquals(4, server.requestCount)
+        }
+
+    @Test
+    fun `mfa_required is returned, nothing is stored, and verifyMfa finishes the sign-in`() =
+        runTest {
+            server.enqueue(jsonResponse(200, """{"status":"mfa_required","mfa_token":"mfa_abc"}"""))
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at9", refreshToken = "rt9")))
+
+            val fox = newClient()
+
+            val result = fox.signIn(email = "a@b.com", password = "pw")
+            assertTrue(result is SignInResult.MfaRequired)
+            val mfaToken = (result as SignInResult.MfaRequired).mfaToken
+            assertEquals("mfa_abc", mfaToken)
+            assertEquals(AuthState.SignedOut, fox.authState.value)
+
+            val user = fox.verifyMfa(mfaToken = mfaToken, code = "123456")
+            assertEquals("usr_eu_1", user.id)
+            assertEquals("at9", fox.getToken())
+
+            server.takeRequest() // sign_in
+            val mfaRequest = server.takeRequest() // sign_in/mfa
+            assertEquals("/v1/client/sign_in/mfa", mfaRequest.requestUrl?.encodedPath)
         }
 }

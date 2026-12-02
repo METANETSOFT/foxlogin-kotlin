@@ -2,6 +2,19 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.3.0
+
+- **Breaking:** `signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` now return
+  a `SignInResult` sealed class instead of `User` directly: either `SignInResult.SignedIn` (with
+  the user, stored as before) or `SignInResult.MfaRequired` (with an `mfaToken`; nothing is
+  stored) when the user has two-factor authentication on.
+- `verifyMfa(mfaToken, code)` completes a sign-in for users with two-factor authentication,
+  posting `{"mfa_token", "code"}` to `/v1/client/sign_in/mfa` and storing the session.
+- `sendSignInCode(email)` / `signInWithCode(email, code)`: passwordless sign-in via an emailed
+  code.
+- `startPasswordReset(email)` / `confirmPasswordReset(email, code, password)`: password reset via
+  an emailed code; confirming ends all other sessions and signs in.
+
 ## 0.1.0
 
 Initial release.

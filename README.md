@@ -13,7 +13,7 @@ server-side token verification and the management API use one of the Fox Login s
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.1.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
@@ -21,7 +21,7 @@ server-side token verification and the management API use one of the Fox Login s
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.1.0")
+    implementation("app.foxlogin:foxlogin-kotlin:0.3.0")
 }
 ```
 
@@ -33,17 +33,24 @@ if your project does not already depend on it.
 
 ```kotlin
 import app.foxlogin.FoxLoginClient
+import app.foxlogin.SignInResult
 
 val fox = FoxLoginClient(publishableKey = "pk_live_eu_...")
 
 // Sign up (always resolves to "verification_sent", also when the email already has an account).
 fox.signUp(email = "jane@example.com", password = "s3cret!", country = "TR")
 
-// Verify the code sent by email; this stores the session.
-val user = fox.verifySignUp(email = "jane@example.com", code = "123456")
+// Verify the code sent by email.
+when (val result = fox.verifySignUp(email = "jane@example.com", code = "123456")) {
+    is SignInResult.SignedIn -> println("signed in as ${result.user.email}") // session is already stored
+    is SignInResult.MfaRequired -> {
+        // ask the user for their TOTP/recovery code, then:
+        val user = fox.verifyMfa(mfaToken = result.mfaToken, code = "123456") // stores the session
+    }
+}
 
-// ... or sign in directly:
-val user2 = fox.signIn(email = "jane@example.com", password = "s3cret!")
+// ... or sign in directly — same SignInResult shape:
+val signInResult = fox.signIn(email = "jane@example.com", password = "s3cret!")
 
 // A valid access token, refreshed automatically when it's about to expire.
 // Send this to your backend as `Authorization: Bearer <token>`.
@@ -60,11 +67,26 @@ fox.authState.collect { state ->
 fox.signOut()
 ```
 
+`signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` all return `SignInResult`:
+`SignedIn` when no second factor is configured, or `MfaRequired` when the user has TOTP on —
+nothing is stored until `verifyMfa` succeeds.
+
 Every method on `FoxLoginClient` is a `suspend` function — call it from a coroutine (a
 `viewModelScope` on Android, or any `CoroutineScope` on the JVM). `getToken()` refreshes the
 access token when it has less than 60 seconds left; if several coroutines call `getToken()`
 concurrently, they share exactly one network refresh (refresh tokens rotate, so running two
 refreshes in parallel would be detected as reuse and end the session).
+
+### Passwordless sign-in and password reset
+
+```kotlin
+fox.sendSignInCode(email = "jane@example.com") // always CodeSentResult("code_sent")
+val result = fox.signInWithCode(email = "jane@example.com", code = "123456")
+
+fox.startPasswordReset(email = "jane@example.com") // always CodeSentResult("code_sent")
+val reset = fox.confirmPasswordReset(email = "jane@example.com", code = "654321", password = "new-s3cret!")
+// confirmPasswordReset ends every other session
+```
 
 ## Session storage
 
@@ -142,6 +164,11 @@ pass a region yourself. Override the host for tests or self-hosting with `baseUr
 ```kotlin
 val fox = FoxLoginClient(publishableKey = "pk_test_eu_...", baseUrl = "http://localhost:8080")
 ```
+
+## SDK contract
+
+This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at
+version 0.3 (two-factor sign-in).
 
 ## License
 

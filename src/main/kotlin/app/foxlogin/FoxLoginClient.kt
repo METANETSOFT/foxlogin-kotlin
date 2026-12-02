@@ -151,19 +151,70 @@ public class FoxLoginClient(
     }
 
     /** Completes sign-up with the code sent to [email] and stores the resulting session. */
-    public suspend fun verifySignUp(email: String, code: String): User {
+    public suspend fun verifySignUp(email: String, code: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        val result = post("/v1/client/sign_up/verify", body) { json.decodeFromString<Session>(it) }
+        return completeSignIn("/v1/client/sign_up/verify", body)
+    }
+
+    /** Signs in with email and password and stores the resulting session. */
+    public suspend fun signIn(email: String, password: String): SignInResult {
+        val body = buildJsonObject { put("email", email); put("password", password) }.toString()
+        return completeSignIn("/v1/client/sign_in", body)
+    }
+
+    /** Emails a sign-in code. Always resolves to `code_sent`. */
+    public suspend fun sendSignInCode(email: String): CodeSentResult {
+        val body = buildJsonObject { put("email", email) }.toString()
+        return post("/v1/client/sign_in/email_code", body) { json.decodeFromString<CodeSentResult>(it) }
+    }
+
+    /** Signs in with the emailed code (passwordless) and stores the resulting session. */
+    public suspend fun signInWithCode(email: String, code: String): SignInResult {
+        val body = buildJsonObject { put("email", email); put("code", code) }.toString()
+        return completeSignIn("/v1/client/sign_in/email_code/verify", body)
+    }
+
+    /** Emails a password reset code. Always resolves to `code_sent`. */
+    public suspend fun startPasswordReset(email: String): CodeSentResult {
+        val body = buildJsonObject { put("email", email) }.toString()
+        return post("/v1/client/password_reset", body) { json.decodeFromString<CodeSentResult>(it) }
+    }
+
+    /** Sets the new password with the emailed code, ends all other sessions and signs in. */
+    public suspend fun confirmPasswordReset(email: String, code: String, password: String): SignInResult {
+        val body = buildJsonObject { put("email", email); put("code", code); put("password", password) }.toString()
+        return completeSignIn("/v1/client/password_reset/confirm", body)
+    }
+
+    /** Second step when a sign-in returned [SignInResult.MfaRequired]: a TOTP or recovery code. */
+    public suspend fun verifyMfa(mfaToken: String, code: String): User {
+        val body = buildJsonObject { put("mfa_token", mfaToken); put("code", code) }.toString()
+        val result = post("/v1/client/sign_in/mfa", body) { json.decodeFromString<Session>(it) }
         save(result.user, result.toTokenPair())
         return result.user
     }
 
-    /** Signs in with email and password and stores the resulting session. */
-    public suspend fun signIn(email: String, password: String): User {
-        val body = buildJsonObject { put("email", email); put("password", password) }.toString()
-        val result = post("/v1/client/sign_in", body) { json.decodeFromString<Session>(it) }
-        save(result.user, result.toTokenPair())
-        return result.user
+    /**
+     * Posts a sign-in-shaped request and interprets the response: either a [Session] (stored,
+     * [SignInResult.SignedIn] returned) or `{"status":"mfa_required","mfa_token"}` (nothing
+     * stored, [SignInResult.MfaRequired] returned).
+     */
+    private suspend fun completeSignIn(path: String, body: String): SignInResult {
+        val r = post(path, body) { json.decodeFromString<SignInResponse>(it) }
+        if (r.status == "mfa_required") {
+            return SignInResult.MfaRequired(requireNotNull(r.mfaToken))
+        }
+        val user = requireNotNull(r.user)
+        val tokens =
+            TokenPair(
+                sessionId = requireNotNull(r.sessionId),
+                accessToken = requireNotNull(r.accessToken),
+                refreshToken = requireNotNull(r.refreshToken),
+                tokenType = r.tokenType ?: "Bearer",
+                expiresIn = requireNotNull(r.expiresIn),
+            )
+        save(user, tokens)
+        return SignInResult.SignedIn(user)
     }
 
     /**
