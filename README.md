@@ -1,0 +1,148 @@
+# Fox Login Kotlin SDK
+
+Official **Kotlin client SDK** for [Fox Login](https://foxlogin.app) — end-user sign-up, sign-in
+and session management for Android and JVM apps. This package is the client part only; for
+server-side token verification and the management API use one of the Fox Login server SDKs
+(e.g. Java, Python, Go, ...).
+
+## Install
+
+### Maven
+
+```xml
+<dependency>
+  <groupId>app.foxlogin</groupId>
+  <artifactId>foxlogin-kotlin</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+### Gradle (Kotlin DSL)
+
+```kotlin
+dependencies {
+    implementation("app.foxlogin:foxlogin-kotlin:0.1.0")
+}
+```
+
+Requires Kotlin 2.x and JVM 17+ (works on Android with minSdk 24+ via desugaring, or any JVM
+server/desktop app). Built on OkHttp and `kotlinx.serialization`; add `kotlinx-coroutines-core`
+if your project does not already depend on it.
+
+## Quick start
+
+```kotlin
+import app.foxlogin.FoxLoginClient
+
+val fox = FoxLoginClient(publishableKey = "pk_live_eu_...")
+
+// Sign up (always resolves to "verification_sent", also when the email already has an account).
+fox.signUp(email = "jane@example.com", password = "s3cret!", country = "TR")
+
+// Verify the code sent by email; this stores the session.
+val user = fox.verifySignUp(email = "jane@example.com", code = "123456")
+
+// ... or sign in directly:
+val user2 = fox.signIn(email = "jane@example.com", password = "s3cret!")
+
+// A valid access token, refreshed automatically when it's about to expire.
+// Send this to your backend as `Authorization: Bearer <token>`.
+val token = fox.getToken()
+
+// Observe auth state (sign-in, refresh, sign-out):
+fox.authState.collect { state ->
+    when (state) {
+        is app.foxlogin.AuthState.SignedIn -> println("signed in as ${state.user.email}")
+        app.foxlogin.AuthState.SignedOut -> println("signed out")
+    }
+}
+
+fox.signOut()
+```
+
+Every method on `FoxLoginClient` is a `suspend` function — call it from a coroutine (a
+`viewModelScope` on Android, or any `CoroutineScope` on the JVM). `getToken()` refreshes the
+access token when it has less than 60 seconds left; if several coroutines call `getToken()`
+concurrently, they share exactly one network refresh (refresh tokens rotate, so running two
+refreshes in parallel would be detected as reuse and end the session).
+
+## Session storage
+
+By default the session (refresh token, access token and user) is kept in memory only — it is
+lost when the process exits. Pass your own `SessionStorage` to persist it securely:
+
+```kotlin
+interface SessionStorage {
+    suspend fun get(key: String): String?
+    suspend fun set(key: String, value: String)
+    suspend fun remove(key: String)
+}
+```
+
+### Android: `EncryptedSharedPreferences` adapter
+
+```kotlin
+import android.content.Context
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import app.foxlogin.SessionStorage
+
+class EncryptedPrefsSessionStorage(context: Context) : SessionStorage {
+    private val prefs = EncryptedSharedPreferences.create(
+        context,
+        "foxlogin_session",
+        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
+
+    override suspend fun get(key: String): String? = prefs.getString(key, null)
+
+    override suspend fun set(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+
+    override suspend fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+}
+
+val fox = FoxLoginClient(
+    publishableKey = "pk_live_eu_...",
+    storage = EncryptedPrefsSessionStorage(applicationContext),
+)
+```
+
+(This requires `androidx.security:security-crypto` in your own app; it is not a dependency of
+this SDK.)
+
+## Error handling
+
+Every failed call throws `FoxLoginError`:
+
+```kotlin
+import app.foxlogin.FoxLoginError
+
+try {
+    fox.signIn(email = "jane@example.com", password = "wrong")
+} catch (e: FoxLoginError) {
+    println("${e.status} ${e.code}: ${e.message}") // e.g. 401 invalid_credentials: ...
+    if (e.retryable) {
+        // e.retryAfter: seconds to wait, from the Retry-After header (e.g. on 429/503)
+    }
+}
+```
+
+## Region
+
+The region is parsed from the publishable key: `pk_live_eu_...` talks to
+`https://eu.auth.foxlogin.app`, `pk_live_tr_...` to `https://tr.auth.foxlogin.app`. You never
+pass a region yourself. Override the host for tests or self-hosting with `baseUrl`:
+
+```kotlin
+val fox = FoxLoginClient(publishableKey = "pk_test_eu_...", baseUrl = "http://localhost:8080")
+```
+
+## License
+
+MIT

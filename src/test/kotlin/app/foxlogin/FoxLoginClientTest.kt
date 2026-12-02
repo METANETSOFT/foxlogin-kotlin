@@ -1,0 +1,189 @@
+package app.foxlogin
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Mirrors the client-relevant cases in the TypeScript reference SDK's `test/sdk.test.js`:
+ * region-from-key, sign-in stores a session and sends the publishable-key header, concurrent
+ * [FoxLoginClient.getToken] calls share exactly one refresh HTTP call, a 401 on refresh signs
+ * out, and a 429 with `Retry-After` surfaces on [FoxLoginError].
+ */
+class FoxLoginClientTest {
+    private val testJson = Json { ignoreUnknownKeys = true }
+
+    private val user =
+        User(
+            id = "usr_eu_1",
+            region = "EU",
+            email = "a@b.com",
+            emailVerified = true,
+            name = null,
+            country = "DE",
+            status = "active",
+            labels = emptyMap(),
+            createdAt = "2026-12-02T00:00:00Z",
+            lastSignInAt = null,
+        )
+
+    private lateinit var server: MockWebServer
+
+    @BeforeTest
+    fun start() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @AfterTest
+    fun stop() {
+        server.shutdown()
+    }
+
+    private fun baseUrl(): String = server.url("/").toString().trimEnd('/')
+
+    private fun newClient(publishableKey: String = "pk_live_eu_x"): FoxLoginClient =
+        FoxLoginClient(
+            publishableKey = publishableKey,
+            baseUrl = baseUrl(),
+            httpClient = OkHttpClient(),
+        )
+
+    private fun sessionJson(
+        accessToken: String = "at1",
+        refreshToken: String = "rt1",
+        expiresIn: Long = 600,
+    ): String =
+        testJson.encodeToString(
+            Session(
+                user = user,
+                sessionId = "ses_1",
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                tokenType = "Bearer",
+                expiresIn = expiresIn,
+            ),
+        )
+
+    private fun tokenPairJson(accessToken: String, refreshToken: String): String =
+        testJson.encodeToString(
+            TokenPair(
+                sessionId = "ses_1",
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                tokenType = "Bearer",
+                expiresIn = 600,
+            ),
+        )
+
+    private fun jsonResponse(code: Int, body: String): MockResponse =
+        MockResponse()
+            .setResponseCode(code)
+            .setHeader("Content-Type", "application/json")
+            .setBody(body)
+
+    @Test
+    fun `region is parsed from the publishable key`() {
+        assertEquals("tr", regionFromPublishableKey("pk_live_tr_abc"))
+        assertEquals("eu", regionFromPublishableKey("pk_test_eu_abc"))
+
+        val eu = FoxLoginClient(publishableKey = "pk_live_eu_x")
+        assertEquals("https://eu.auth.foxlogin.app", eu.baseUrl)
+
+        val error = assertFailsWith<FoxLoginError> { regionFromPublishableKey("pk_live_abc") }
+        assertEquals("invalid_publishable_key", error.code)
+    }
+
+    @Test
+    fun `sign-in stores the session and sends the publishable key header`() =
+        runTest {
+            server.enqueue(jsonResponse(200, sessionJson()))
+
+            val fox = newClient()
+            val signedInUser = fox.signIn(email = "a@b.com", password = "pw")
+            assertEquals("usr_eu_1", signedInUser.id)
+
+            val recorded = server.takeRequest()
+            assertEquals("pk_live_eu_x", recorded.getHeader("X-Fox-Publishable-Key"))
+
+            assertEquals("at1", fox.getToken())
+
+            val state = fox.authState.value
+            assertTrue(state is AuthState.SignedIn)
+            assertEquals("usr_eu_1", (state as AuthState.SignedIn).user.id)
+        }
+
+    @Test
+    fun `concurrent getToken calls share exactly one refresh HTTP call`() =
+        runTest {
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 30)))
+            server.enqueue(jsonResponse(200, tokenPairJson(accessToken = "at2", refreshToken = "rt2")))
+
+            val fox = newClient()
+            fox.signIn(email = "a@b.com", password = "pw")
+
+            val tokens =
+                listOf(
+                    async { fox.getToken() },
+                    async { fox.getToken() },
+                    async { fox.getToken() },
+                ).map { it.await() }
+
+            assertEquals(listOf("at2", "at2", "at2"), tokens)
+
+            server.takeRequest() // sign_in
+            val refreshRequest = server.takeRequest()
+            assertEquals("/v1/client/token", refreshRequest.requestUrl?.encodedPath)
+            assertEquals(2, server.requestCount, "expected exactly one request to /v1/client/token")
+
+            fox.close()
+        }
+
+    @Test
+    fun `a 401 on refresh signs out`() =
+        runTest {
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 1)))
+            server.enqueue(
+                jsonResponse(401, """{"error":{"code":"invalid_refresh_token","message":"expired"}}"""),
+            )
+
+            val fox = newClient()
+            fox.signIn(email = "a@b.com", password = "pw")
+
+            assertNull(fox.getToken())
+            assertEquals(AuthState.SignedOut, fox.authState.value)
+
+            fox.close()
+        }
+
+    @Test
+    fun `a 429 with Retry-After surfaces on FoxLoginError`() =
+        runTest {
+            server.enqueue(
+                jsonResponse(429, """{"error":{"code":"rate_limited","message":"slow","retryable":true}}""")
+                    .setHeader("Retry-After", "60"),
+            )
+
+            val fox = newClient(publishableKey = "pk_live_tr_x")
+
+            val error =
+                assertFailsWith<FoxLoginError> {
+                    fox.signIn(email = "a@b.com", password = "pw")
+                }
+            assertEquals("rate_limited", error.code)
+            assertEquals(60L, error.retryAfter)
+            assertEquals(429, error.status)
+            assertTrue(error.retryable)
+        }
+}
