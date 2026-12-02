@@ -7,7 +7,7 @@ language's conventions (camelCase, snake_case, PascalCase) but keep these meanin
 
 | Purpose | URL |
 |---|---|
-| Management API (tenant backend, API key) | `https://api.foxlogin.app/v1` |
+| Management API (your backend, secret key or organization API key) | `https://api.foxlogin.app/v1` |
 | End-user endpoints (SDK in browser/app, publishable key) | `https://<region>.auth.foxlogin.app` |
 | Public keys for token verification | `https://api.foxlogin.app/.well-known/jwks.json` (also on each region host) |
 
@@ -72,7 +72,22 @@ Rules:
   `applicationId` must equal claim `app`.
 - Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object), `iat`, `exp`.
 
-### Management client — `Authorization: Bearer fk_live_…`
+### Management client — `Authorization: Bearer sk_live_…` or `fk_live_…`
+
+Pass a secret key (`sk_live_…`) for one application, or an organization API key (`fk_live_…`)
+for all applications.
+
+| Key | Format | Reaches |
+|---|---|---|
+| Secret key | `sk_live_<region>_<random>` | the Management API for its own application only, limited by the key's role (`admin`, `editor`, `viewer`); several per application; env var `FOXLOGIN_SECRET_KEY` |
+| Organization API key | `fk_live_<random>` | every application of the organization, including `applications.create`, limited by its scopes |
+
+The admin client takes either key through its existing API key option (an idiomatic `secretKey`
+alias is allowed) and sends it unchanged as `Authorization: Bearer <key>`. A key that starts with
+neither `sk_` nor `fk_` fails before any request with `invalid_api_key`, message "Use a secret
+key (sk_live_…) or an organization API key (fk_live_…)." The SDK does not check roles or the
+application; the API answers `403 secret_key_not_allowed` (for example `applications.create`
+with a secret key), `403 missing_scope`, or `404 not_found` for another application.
 
 | Method | HTTP |
 |---|---|
@@ -82,7 +97,8 @@ Rules:
 | `users.create(appId, {email, country, name?, labels?, password?, emailVerified?})` | `POST /v1/applications/{appId}/users` → 201, `409 email_exists` (`details.user_id`) |
 | `users.get(appId, userId)` | `GET /v1/applications/{appId}/users/{userId}` |
 
-Errors → the same `FoxLoginError`. `503` responses carry `Retry-After`.
+Errors → the same `FoxLoginError`. `503` responses carry `Retry-After`. With a secret key,
+`applications.list()` returns only its own application.
 
 ## Packaging
 

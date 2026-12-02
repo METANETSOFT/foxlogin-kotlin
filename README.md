@@ -29,6 +29,10 @@ Requires Kotlin 2.x and JVM 17+ (works on Android with minSdk 24+ via desugaring
 server/desktop app). Built on OkHttp and `kotlinx.serialization`; add `kotlinx-coroutines-core`
 if your project does not already depend on it.
 
+This SDK takes only the publishable key (`pk_live_…`), which is safe to ship in an app. Secret
+keys (`sk_live_…`) and organization API keys (`fk_live_…`) belong on your server, where a server
+SDK calls the Management API with them. Never put them in an app.
+
 ## Quick start
 
 ```kotlin
