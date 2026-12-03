@@ -232,4 +232,97 @@ class FoxLoginClientTest {
             val mfaRequest = server.takeRequest() // sign_in/mfa
             assertEquals("/v1/client/sign_in/mfa", mfaRequest.requestUrl?.encodedPath)
         }
+
+    @Test
+    fun `google - start URL, redirect parsing, code exchange, country step`() =
+        runTest {
+            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
+            server.enqueue(
+                jsonResponse(
+                    200,
+                    testJson.encodeToString(
+                        Session(
+                            user = user.copy(country = "TR", profile = mapOf("username" to kotlinx.serialization.json.JsonPrimitive("ayse"))),
+                            sessionId = "ses_1",
+                            accessToken = "at8",
+                            refreshToken = "rt8",
+                            expiresIn = 600,
+                        ),
+                    ),
+                ),
+            )
+
+            val eu = FoxLoginClient(publishableKey = "pk_live_eu_x")
+            assertEquals(
+                "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x" +
+                    "&redirect_uri=myapp%3A%2F%2Fauth&state=s1&country=TR",
+                eu.googleSignInUrl(redirectUri = "myapp://auth", state = "s1", country = "TR"),
+            )
+            assertTrue("state=" !in eu.googleSignInUrl(redirectUri = "myapp://auth"))
+
+            assertNull(parseGoogleRedirect("myapp://auth"))
+            val bad = assertFailsWith<FoxLoginError> { parseGoogleRedirect("myapp://auth?fox_code=fx1&state=other", expectedState = "s1") }
+            assertEquals("invalid_state", bad.code)
+
+            val fox = newClient()
+            val ok = parseGoogleRedirect("myapp://auth?fox_code=fx1&state=s1", expectedState = "s1")!!
+            assertTrue(fox.exchangeGoogleCode(ok.code!!) is SignInResult.SignedIn)
+            assertEquals("at7", fox.getToken())
+            val tokenRequest = server.takeRequest()
+            assertEquals("/v1/client/oauth/token", tokenRequest.requestUrl?.encodedPath)
+            assertEquals("""{"code":"fx1"}""", tokenRequest.body.readUtf8())
+            assertEquals("pk_live_eu_x", tokenRequest.getHeader("X-Fox-Publishable-Key"))
+
+            val country = parseGoogleRedirect("myapp://auth?fox_status=country_required&fox_ticket=fxc_1")!!
+            assertTrue(country.countryRequired)
+            val done = fox.completeGoogleSignUp(ticket = country.ticket!!, country = "TR") as SignInResult.SignedIn
+            assertEquals("TR", done.user.country)
+            assertEquals("ayse", done.user.profile?.get("username")?.toString()?.trim('"'))
+            assertEquals("""{"ticket":"fxc_1","country":"TR"}""", server.takeRequest().body.readUtf8())
+
+            assertEquals("access_denied", parseGoogleRedirect("myapp://auth?fox_error=access_denied")!!.error)
+        }
+
+    @Test
+    fun `app config, sign-up profile and field errors`() =
+        runTest {
+            server.enqueue(
+                jsonResponse(
+                    200,
+                    """{"id":"app_1","name":"A","region":"EU","sign_in":{"password":true,"email_code":false},""" +
+                        """"providers":{"google":{"enabled":true}},"user_fields":{"fields":{"username":{"mode":"required","editable":true}},""" +
+                        """"custom":[{"key":"plan","label":"Plan","type":"select","mode":"optional","editable":true,"options":["free","pro"]}]},""" +
+                        """"country_restriction":{"mode":"all","countries":[]}}""",
+                ),
+            )
+            server.enqueue(jsonResponse(202, """{"status":"verification_sent"}"""))
+            server.enqueue(
+                jsonResponse(409, """{"error":{"code":"field_taken","message":"Taken","details":{"field":"username"}}}"""),
+            )
+
+            val fox = newClient()
+            val app = fox.getAppConfig()
+            val appRequest = server.takeRequest()
+            assertEquals("GET", appRequest.method)
+            assertEquals("/v1/client/app", appRequest.requestUrl?.encodedPath)
+            assertEquals("pk_live_eu_x", appRequest.getHeader("X-Fox-Publishable-Key"))
+            assertTrue(!app.signIn.emailCode)
+            assertTrue(app.providers.google.enabled)
+            assertEquals("required", app.fieldMode("username"))
+            assertEquals("optional", app.fieldMode("plan"))
+            assertEquals("off", app.fieldMode("phone"))
+            assertEquals(listOf("free", "pro"), app.userFields.custom.single().options)
+
+            fox.signUp(email = "a@b.com", password = "pw", country = "TR", profile = mapOf("username" to "ayse", "age" to 30))
+            val sent = testJson.parseToJsonElement(server.takeRequest().body.readUtf8()) as kotlinx.serialization.json.JsonObject
+            assertEquals("""{"username":"ayse","age":30}""", sent["profile"].toString())
+
+            val error =
+                assertFailsWith<FoxLoginError> {
+                    fox.signUp(email = "b@b.com", password = "pw", country = "TR", profile = mapOf("username" to "taken"))
+                }
+            assertEquals(409, error.status)
+            assertEquals("field_taken", error.code)
+            assertEquals("username", error.details["field"])
+        }
 }

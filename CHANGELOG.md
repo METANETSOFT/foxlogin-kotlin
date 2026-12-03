@@ -2,6 +2,19 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.4.0 — 2026-12-03
+
+- Google sign-in: `googleSignInUrl(redirectUri, state, country)`,
+  `parseGoogleRedirect(url, expectedState)` (reads `fox_code`, `fox_status=country_required` +
+  `fox_ticket` or `fox_error`, and checks the state), `exchangeGoogleCode(code)` (returns a
+  `SignInResult` like `signIn`) and `completeGoogleSignUp(ticket, country)`. Works the same with
+  Fox Login's Google app and with an application's own Google app.
+- `getAppConfig()` returns an `AppConfig` with the application's sign-in methods, providers and
+  user fields (`fieldMode(key)`); `signUp` takes `profile` with the values of those fields and
+  `User.profile` holds them.
+- New error codes `method_disabled`, `missing_field`, `invalid_field` and `field_taken` arrive
+  as `FoxLoginError`; `details["field"]` names the field.
+
 ## 0.3.0
 
 - **Breaking:** `signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` now return

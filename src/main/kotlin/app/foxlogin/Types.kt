@@ -2,6 +2,7 @@ package app.foxlogin
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 /** An end user of your application. */
 @Serializable
@@ -16,6 +17,8 @@ public data class User(
     val labels: Map<String, String> = emptyMap(),
     @SerialName("created_at") val createdAt: String,
     @SerialName("last_sign_in_at") val lastSignInAt: String? = null,
+    /** Values of the application's user fields (username, phone, custom fields…), or `null`. */
+    val profile: Map<String, JsonElement>? = null,
 )
 
 /** An access/refresh token pair returned by sign-in, sign-up verification and refresh. */
@@ -81,3 +84,84 @@ internal data class SignInResponse(
     @SerialName("token_type") val tokenType: String? = null,
     @SerialName("expires_in") val expiresIn: Long? = null,
 )
+
+/** Whether a user field is shown at sign-up: [mode] is `off`, `optional` or `required`. */
+@Serializable
+public data class FieldRule(val mode: String = "off", val editable: Boolean = false)
+
+/**
+ * An application-defined user field. [type] is `text`, `number`, `date`, `boolean`, `select` or
+ * `url`; [options] is set for `select`.
+ */
+@Serializable
+public data class CustomField(
+    val key: String,
+    val label: String = key,
+    val type: String = "text",
+    val mode: String = "off",
+    val editable: Boolean = false,
+    val options: List<String>? = null,
+)
+
+/** Built-in fields keyed by name, and the application's custom fields. */
+@Serializable
+public data class UserFields(
+    val fields: Map<String, FieldRule> = emptyMap(),
+    val custom: List<CustomField> = emptyList(),
+)
+
+/** Which sign-in methods are on. */
+@Serializable
+public data class SignInMethods(
+    val password: Boolean = true,
+    @SerialName("email_code") val emailCode: Boolean = false,
+)
+
+/** Whether a sign-in provider is on. */
+@Serializable
+public data class ProviderState(val enabled: Boolean = false)
+
+/** `{"google": {"enabled": true}}` */
+@Serializable
+public data class Providers(val google: ProviderState = ProviderState())
+
+/** `mode` is `all` or `only_listed`. */
+@Serializable
+public data class CountryRestriction(val mode: String = "all", val countries: List<String> = emptyList())
+
+/**
+ * The public configuration of an application, from [FoxLoginClient.getAppConfig]: which sign-in
+ * methods are on, the providers and the user fields the sign-up form should show.
+ */
+@Serializable
+public data class AppConfig(
+    val id: String,
+    val name: String = "",
+    val region: String = "",
+    @SerialName("sign_in") val signIn: SignInMethods = SignInMethods(),
+    val providers: Providers = Providers(),
+    @SerialName("user_fields") val userFields: UserFields = UserFields(),
+    @SerialName("country_restriction") val countryRestriction: CountryRestriction = CountryRestriction(),
+) {
+    /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown. */
+    public fun fieldMode(key: String): String =
+        userFields.fields[key]?.mode ?: userFields.custom.firstOrNull { it.key == key }?.mode ?: "off"
+}
+
+/**
+ * The query of the page Google sign-in returned to, read by [parseGoogleRedirect]. Exactly one of
+ * [code], [ticket] or [error] is set.
+ */
+public data class GoogleRedirect(
+    /** `fox_code`: pass to [FoxLoginClient.exchangeGoogleCode]. */
+    val code: String? = null,
+    /** `fox_ticket` with `fox_status=country_required`: ask the country, then call [FoxLoginClient.completeGoogleSignUp]. */
+    val ticket: String? = null,
+    /** `fox_error`, e.g. `access_denied`: the sign-in did not finish. */
+    val error: String? = null,
+    /** The `state` passed to [FoxLoginClient.googleSignInUrl], unchanged. */
+    val state: String? = null,
+) {
+    /** A new user whose country is needed. */
+    val countryRequired: Boolean get() = ticket != null
+}

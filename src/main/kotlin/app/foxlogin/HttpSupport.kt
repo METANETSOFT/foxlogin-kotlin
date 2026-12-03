@@ -39,12 +39,27 @@ internal class HttpSupport(private val httpClient: OkHttpClient) {
         headers: Map<String, String>,
         body: String?,
         decode: (String) -> T,
+    ): T = send(url, headers, body, get = false, decode = decode)
+
+    /** GETs [url] and decodes the response with [decode]. Throws [FoxLoginError] on failure. */
+    suspend fun <T> get(
+        url: String,
+        headers: Map<String, String>,
+        decode: (String) -> T,
+    ): T = send(url, headers, null, get = true, decode = decode)
+
+    private suspend fun <T> send(
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+        get: Boolean,
+        decode: (String) -> T,
     ): T = withContext(Dispatchers.IO) {
         val requestBuilder = Request.Builder().url(url)
         requestBuilder.addHeader("Accept", "application/json")
         if (body != null) requestBuilder.addHeader("Content-Type", "application/json")
         for ((k, v) in headers) requestBuilder.addHeader(k, v)
-        requestBuilder.post((body ?: "").toRequestBody(JSON_MEDIA_TYPE))
+        if (get) requestBuilder.get() else requestBuilder.post((body ?: "").toRequestBody(JSON_MEDIA_TYPE))
 
         val response: Response =
             try {

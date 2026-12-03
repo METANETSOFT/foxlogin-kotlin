@@ -15,9 +15,17 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import java.net.URI
+import java.net.URLDecoder
 
 private val REGION_PATTERN = Regex("^pk_(?:live|test)_([a-z]{2})_")
 
@@ -32,6 +40,47 @@ public fun regionFromPublishableKey(key: String): String {
             )
     return match.groupValues[1]
 }
+
+/**
+ * Reads the URL Google sign-in returned to (e.g. `myapp://auth?fox_code=…&state=…`). Returns
+ * `null` when [url] is not a Fox Login return (no `fox_code`, `fox_status` or `fox_error`).
+ *
+ * When you passed a `state` to [FoxLoginClient.googleSignInUrl], pass the same value as
+ * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`.
+ */
+public fun parseGoogleRedirect(url: String, expectedState: String? = null): GoogleRedirect? {
+    val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return null
+    val q =
+        query.split('&').filter { it.isNotEmpty() }.associate { pair ->
+            val i = pair.indexOf('=')
+            val k = if (i < 0) pair else pair.substring(0, i)
+            val v = if (i < 0) "" else pair.substring(i + 1)
+            URLDecoder.decode(k, "UTF-8") to URLDecoder.decode(v, "UTF-8")
+        }
+    if ("fox_code" !in q && "fox_status" !in q && "fox_error" !in q) return null
+    if (expectedState != null && q["state"] != expectedState) {
+        throw FoxLoginError(
+            status = 400,
+            code = "invalid_state",
+            message = "The sign-in did not start in this app. Start again.",
+        )
+    }
+    q["fox_error"]?.let { return GoogleRedirect(error = it, state = q["state"]) }
+    if (q["fox_status"] == "country_required") return GoogleRedirect(ticket = q["fox_ticket"] ?: "", state = q["state"])
+    return GoogleRedirect(code = q["fox_code"], state = q["state"])
+}
+
+private fun toJsonElement(value: Any?): JsonElement =
+    when (value) {
+        null -> JsonNull
+        is JsonElement -> value
+        is String -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is Boolean -> JsonPrimitive(value)
+        is Map<*, *> -> JsonObject(value.entries.associate { (k, v) -> k.toString() to toJsonElement(v) })
+        is Iterable<*> -> JsonArray(value.map { toJsonElement(it) })
+        else -> JsonPrimitive(value.toString())
+    }
 
 @Serializable
 private data class StoredSession(
@@ -131,14 +180,25 @@ public class FoxLoginClient(
     }
 
     /**
+     * The application's public configuration: name, region, which sign-in methods are on, the
+     * providers and the user fields the sign-up form should show (off / optional / required).
+     */
+    public suspend fun getAppConfig(): AppConfig =
+        http.get("$baseUrl/v1/client/app", mapOf("X-Fox-Publishable-Key" to key)) {
+            json.decodeFromString<AppConfig>(it)
+        }
+
+    /**
      * Always resolves to `verification_sent`, also when [email] already has an account. [country]
-     * must be an ISO 3166-1 alpha-2 code.
+     * must be an ISO 3166-1 alpha-2 code. [profile] holds the values of the application's user
+     * fields (see [getAppConfig]); values may be strings, numbers, booleans, lists or maps.
      */
     public suspend fun signUp(
         email: String,
         password: String,
         country: String,
         name: String? = null,
+        profile: Map<String, Any?>? = null,
     ): SignUpResult {
         val body =
             buildJsonObject {
@@ -146,6 +206,7 @@ public class FoxLoginClient(
                 put("password", password)
                 put("country", country)
                 if (name != null) put("name", name)
+                if (profile != null) put("profile", toJsonElement(profile))
             }
         return post("/v1/client/sign_up", body.toString()) { json.decodeFromString<SignUpResult>(it) }
     }
@@ -184,6 +245,34 @@ public class FoxLoginClient(
     public suspend fun confirmPasswordReset(email: String, code: String, password: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code); put("password", password) }.toString()
         return completeSignIn("/v1/client/password_reset/confirm", body)
+    }
+
+    /**
+     * The URL that starts Google sign-in; open it in a browser (a Custom Tab on Android).
+     * [redirectUri] must be one of the application's redirect URLs. Fox Login picks the Google
+     * app itself (its own, or the application's own when set up in the dashboard), so the URL is
+     * the same in both modes. Read the return with [parseGoogleRedirect].
+     */
+    public fun googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null): String {
+        val url =
+            "$baseUrl/v1/oauth/google/start".toHttpUrl().newBuilder()
+                .addQueryParameter("publishable_key", key)
+                .addQueryParameter("redirect_uri", redirectUri)
+        if (!state.isNullOrEmpty()) url.addQueryParameter("state", state)
+        if (!country.isNullOrEmpty()) url.addQueryParameter("country", country)
+        return url.build().toString()
+    }
+
+    /** Exchanges the `fox_code` from the Google sign-in return for a session, like [signIn]. */
+    public suspend fun exchangeGoogleCode(code: String): SignInResult {
+        val body = buildJsonObject { put("code", code) }.toString()
+        return completeSignIn("/v1/client/oauth/token", body)
+    }
+
+    /** New Google user ([GoogleRedirect.countryRequired]): creates the account in [country] and signs in. */
+    public suspend fun completeGoogleSignUp(ticket: String, country: String): SignInResult {
+        val body = buildJsonObject { put("ticket", ticket); put("country", country) }.toString()
+        return completeSignIn("/v1/client/oauth/complete", body)
     }
 
     /** Second step when a sign-in returned [SignInResult.MfaRequired]: a TOTP or recovery code. */

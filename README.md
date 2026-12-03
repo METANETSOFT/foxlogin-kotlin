@@ -13,7 +13,7 @@ server-side token verification and the management API use one of the Fox Login s
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
 </dependency>
 ```
 
@@ -21,7 +21,7 @@ server-side token verification and the management API use one of the Fox Login s
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.3.0")
+    implementation("app.foxlogin:foxlogin-kotlin:0.4.0")
 }
 ```
 
@@ -91,6 +91,39 @@ fox.startPasswordReset(email = "jane@example.com") // always CodeSentResult("cod
 val reset = fox.confirmPasswordReset(email = "jane@example.com", code = "654321", password = "new-s3cret!")
 // confirmPasswordReset ends every other session
 ```
+
+### Sign in with Google
+
+```kotlin
+// Open the start URL in a Custom Tab. The redirect URI (an app link or custom scheme) must be
+// listed under Redirect URLs in the dashboard.
+val state = UUID.randomUUID().toString() // keep it until the app is opened again
+CustomTabsIntent.Builder().build()
+    .launchUrl(context, Uri.parse(fox.googleSignInUrl(redirectUri = "myapp://auth", state = state)))
+
+// In the activity that receives myapp://auth:
+val r = parseGoogleRedirect(intent.data.toString(), expectedState = state) ?: return
+when {
+    r.error != null -> showError(r.error)                     // e.g. "access_denied"
+    r.countryRequired -> fox.completeGoogleSignUp(ticket = r.ticket!!, country = "TR") // ask the user
+    else -> fox.exchangeGoogleCode(r.code!!)                   // SignedIn or MfaRequired
+}
+```
+
+Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
+the same in both cases.
+
+### Sign-up fields
+
+```kotlin
+val app = fox.getAppConfig() // sign-in methods, providers and user fields of the application
+// app.fieldMode("username") == "required" -> show a required username input
+fox.signUp(email, password, country = "TR", profile = mapOf("username" to "ayse", "plan" to "pro"))
+```
+
+A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
+(400) or `field_taken` (409); `error.details["field"]` names the field. A sign-in method that is
+off answers `method_disabled` (403). `User.profile` holds the field values.
 
 ## Session storage
 
