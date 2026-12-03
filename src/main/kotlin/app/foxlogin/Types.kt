@@ -130,6 +130,30 @@ public data class Providers(val google: ProviderState = ProviderState())
 public data class CountryRestriction(val mode: String = "all", val countries: List<String> = emptyList())
 
 /**
+ * Users live in their country's region: [hosts] maps a region (`EU`, `TR`) to its host,
+ * [countries] maps a country code to its region, and [defaultRegion] is used for every other
+ * country.
+ */
+@Serializable
+public data class Regions(
+    val hosts: Map<String, String> = emptyMap(),
+    val countries: Map<String, String> = emptyMap(),
+    @SerialName("default") val defaultRegion: String = "EU",
+)
+
+/** Answer of [FoxLoginClient.checkAvailability]: the normalised [value] and whether it is free. */
+@Serializable
+public data class Availability(
+    val field: String,
+    val value: String,
+    val available: Boolean,
+)
+
+/** Answer of `/v1/client/locate`: the region (and its host) where an address signs in. */
+@Serializable
+internal data class LocateResponse(val region: String, val host: String)
+
+/**
  * The public configuration of an application, from [FoxLoginClient.getAppConfig]: which sign-in
  * methods are on, the providers and the user fields the sign-up form should show.
  */
@@ -142,6 +166,8 @@ public data class AppConfig(
     val providers: Providers = Providers(),
     @SerialName("user_fields") val userFields: UserFields = UserFields(),
     @SerialName("country_restriction") val countryRestriction: CountryRestriction = CountryRestriction(),
+    /** Where users are stored: hosts per region and the country → region map. */
+    val regions: Regions? = null,
 ) {
     /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown. */
     public fun fieldMode(key: String): String =
@@ -161,6 +187,8 @@ public data class GoogleRedirect(
     val error: String? = null,
     /** The `state` passed to [FoxLoginClient.googleSignInUrl], unchanged. */
     val state: String? = null,
+    /** `fox_region` (`eu`, `tr`): the region that issued [code]; pass it to [FoxLoginClient.exchangeGoogleCode]. */
+    val region: String? = null,
 ) {
     /** A new user whose country is needed. */
     val countryRequired: Boolean get() = ticket != null

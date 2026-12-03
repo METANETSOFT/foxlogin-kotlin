@@ -2,6 +2,24 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.6.0 — 2026-12-04
+
+This SDK skipped 0.5.0; its additions (`getProfile`, `updateProfile`) ship here.
+
+- Multi-region: users are stored in their country's region. `signUp` sends to the region of
+  `country` (and retries once at the right region on `wrong_region`); `signIn`, email codes and
+  password reset ask `/v1/client/locate` first; refresh, sign-out, 2FA and profile calls go to
+  the session's region; `exchangeGoogleCode(code, region)` exchanges at `fox_region`
+  (`GoogleRedirect.region`). New `regionForCountry(country)`, the `regionHosts` constructor
+  option and `AppConfig.regions`. `getAppConfig()` is cached.
+- `isValidEmail`, `isValidPhone`, `normalizePhone`, `isValidUsername` (international phone
+  numbers with the country code) and `checkAvailability(field, value)` for usernames and phone
+  numbers. `signUp` rejects a malformed email (`invalid_email`) or phone (`invalid_field`)
+  before sending.
+- `getProfile()` and `updateProfile(name, profile)`: the signed-in user reads and changes their
+  own details (only fields the application marks "user can edit"); `signed_out` (401) without
+  a session.
+
 ## 0.4.0 — 2026-12-03
 
 - Google sign-in: `googleSignInUrl(redirectUri, state, country)`,

@@ -13,7 +13,7 @@ server-side token verification and the management API use one of the Fox Login s
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.4.0</version>
+  <version>0.6.0</version>
 </dependency>
 ```
 
@@ -21,7 +21,7 @@ server-side token verification and the management API use one of the Fox Login s
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.4.0")
+    implementation("app.foxlogin:foxlogin-kotlin:0.6.0")
 }
 ```
 
@@ -81,6 +81,39 @@ access token when it has less than 60 seconds left; if several coroutines call `
 concurrently, they share exactly one network refresh (refresh tokens rotate, so running two
 refreshes in parallel would be detected as reuse and end the session).
 
+### Where users are stored
+
+You never pick a region. Each user is stored in the region of the country they choose at
+sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
+place: sign-up to the country's region, sign-in and codes to the region that has the address,
+session calls (refresh, sign-out, 2FA, profile) to the user's region. Your code is the same
+for every user.
+
+```kotlin
+fox.regionForCountry("TR") // "TR"
+fox.regionForCountry("DE") // "EU"
+```
+
+### Check input before sending
+
+```kotlin
+import app.foxlogin.isValidEmail
+import app.foxlogin.isValidPhone
+import app.foxlogin.isValidUsername
+import app.foxlogin.normalizePhone
+
+isValidEmail("ayse@anka.com.tr")    // true
+normalizePhone("+90 532 123 45 67") // "+905321234567" (the country code is required)
+isValidPhone("0532 123 45 67")      // false
+isValidUsername("ece_k")            // true
+fox.checkAvailability(field = "username", value = "ece") // Availability(field, value, available = true)
+```
+
+`checkAvailability` works for usernames and phone numbers (unique in the application across
+all regions). Email addresses are never checked this way, so nobody can find out which
+addresses have accounts. `signUp` throws `FoxLoginError` `invalid_email` (or `invalid_field`
+with `details["field"] == "phone"`) before sending anything when the input is malformed.
+
 ### Passwordless sign-in and password reset
 
 ```kotlin
@@ -106,7 +139,7 @@ val r = parseGoogleRedirect(intent.data.toString(), expectedState = state) ?: re
 when {
     r.error != null -> showError(r.error)                     // e.g. "access_denied"
     r.countryRequired -> fox.completeGoogleSignUp(ticket = r.ticket!!, country = "TR") // ask the user
-    else -> fox.exchangeGoogleCode(r.code!!)                   // SignedIn or MfaRequired
+    else -> fox.exchangeGoogleCode(r.code!!, region = r.region) // SignedIn or MfaRequired
 }
 ```
 
@@ -124,6 +157,17 @@ fox.signUp(email, password, country = "TR", profile = mapOf("username" to "ayse"
 A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
 (400) or `field_taken` (409); `error.details["field"]` names the field. A sign-in method that is
 off answers `method_disabled` (403). `User.profile` holds the field values.
+
+### Users edit their profile
+
+```kotlin
+val me = fox.getProfile() // fresh from the server, with the profile
+fox.updateProfile(name = "Ece", profile = mapOf("username" to "ece")) // only "user can edit" fields
+```
+
+Both need a signed-in user (otherwise `FoxLoginError` `signed_out`, 401) and update the stored
+user and `authState`. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
+`field_taken` (409), with `details["field"]`.
 
 ## Session storage
 
@@ -194,12 +238,18 @@ try {
 
 ## Region
 
-The region is parsed from the publishable key: `pk_live_eu_...` talks to
-`https://eu.auth.foxlogin.app`, `pk_live_tr_...` to `https://tr.auth.foxlogin.app`. You never
-pass a region yourself. Override the host for tests or self-hosting with `baseUrl`:
+The entry region is parsed from the publishable key: `pk_live_eu_...` starts at
+`https://eu.auth.foxlogin.app`, `pk_live_tr_...` at `https://tr.auth.foxlogin.app`. From there
+each call goes to the user's region (see "Where users are stored"); you never pass a region
+yourself. Override the hosts for tests or self-hosting with `baseUrl` (the entry host) and
+`regionHosts`:
 
 ```kotlin
-val fox = FoxLoginClient(publishableKey = "pk_test_eu_...", baseUrl = "http://localhost:8080")
+val fox = FoxLoginClient(
+    publishableKey = "pk_test_eu_...",
+    baseUrl = "http://localhost:8081",
+    regionHosts = mapOf("EU" to "http://localhost:8081", "TR" to "http://localhost:8082"),
+)
 ```
 
 ## SDK contract

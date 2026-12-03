@@ -4,7 +4,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import kotlin.test.AfterTest
@@ -12,6 +18,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -58,7 +65,12 @@ class FoxLoginClientTest {
             publishableKey = publishableKey,
             baseUrl = baseUrl(),
             httpClient = OkHttpClient(),
+            regionHosts = mapOf("EU" to baseUrl(), "tr" to "${baseUrl()}/"),
         )
+
+    /** `/v1/client/locate` answer: the address signs in at the (mock) EU host. */
+    private fun locateResponse(): MockResponse =
+        jsonResponse(200, """{"region":"EU","host":"https://eu.auth.foxlogin.app"}""")
 
     private fun sessionJson(
         accessToken: String = "at1",
@@ -108,6 +120,7 @@ class FoxLoginClientTest {
     @Test
     fun `sign-in stores the session and sends the publishable key header`() =
         runTest {
+            server.enqueue(locateResponse())
             server.enqueue(jsonResponse(200, sessionJson()))
 
             val fox = newClient()
@@ -116,7 +129,9 @@ class FoxLoginClientTest {
             val signedInUser = (result as SignInResult.SignedIn).user
             assertEquals("usr_eu_1", signedInUser.id)
 
+            assertEquals("/v1/client/locate", server.takeRequest().requestUrl?.encodedPath)
             val recorded = server.takeRequest()
+            assertEquals("/v1/client/sign_in", recorded.requestUrl?.encodedPath)
             assertEquals("pk_live_eu_x", recorded.getHeader("X-Fox-Publishable-Key"))
 
             assertEquals("at1", fox.getToken())
@@ -129,6 +144,7 @@ class FoxLoginClientTest {
     @Test
     fun `concurrent getToken calls share exactly one refresh HTTP call`() =
         runTest {
+            server.enqueue(locateResponse())
             server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 30)))
             server.enqueue(jsonResponse(200, tokenPairJson(accessToken = "at2", refreshToken = "rt2")))
 
@@ -144,10 +160,11 @@ class FoxLoginClientTest {
 
             assertEquals(listOf("at2", "at2", "at2"), tokens)
 
+            server.takeRequest() // locate
             server.takeRequest() // sign_in
             val refreshRequest = server.takeRequest()
             assertEquals("/v1/client/token", refreshRequest.requestUrl?.encodedPath)
-            assertEquals(2, server.requestCount, "expected exactly one request to /v1/client/token")
+            assertEquals(3, server.requestCount, "expected exactly one request to /v1/client/token")
 
             fox.close()
         }
@@ -155,6 +172,7 @@ class FoxLoginClientTest {
     @Test
     fun `a 401 on refresh signs out`() =
         runTest {
+            server.enqueue(locateResponse())
             server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 1)))
             server.enqueue(
                 jsonResponse(401, """{"error":{"code":"invalid_refresh_token","message":"expired"}}"""),
@@ -192,6 +210,7 @@ class FoxLoginClientTest {
     @Test
     fun `passwordless and reset calls hit the right paths and store the session`() =
         runTest {
+            server.enqueue(locateResponse()) // asked once, then cached for the address
             server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
             server.enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
             server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
@@ -207,12 +226,13 @@ class FoxLoginClientTest {
             fox.confirmPasswordReset(email = "a@b.com", code = "654321", password = "new-password")
             assertEquals("at8", fox.getToken())
 
-            assertEquals(4, server.requestCount)
+            assertEquals(5, server.requestCount)
         }
 
     @Test
     fun `mfa_required is returned, nothing is stored, and verifyMfa finishes the sign-in`() =
         runTest {
+            server.enqueue(locateResponse())
             server.enqueue(jsonResponse(200, """{"status":"mfa_required","mfa_token":"mfa_abc"}"""))
             server.enqueue(jsonResponse(200, sessionJson(accessToken = "at9", refreshToken = "rt9")))
 
@@ -228,6 +248,7 @@ class FoxLoginClientTest {
             assertEquals("usr_eu_1", user.id)
             assertEquals("at9", fox.getToken())
 
+            server.takeRequest() // locate
             server.takeRequest() // sign_in
             val mfaRequest = server.takeRequest() // sign_in/mfa
             assertEquals("/v1/client/sign_in/mfa", mfaRequest.requestUrl?.encodedPath)
@@ -325,4 +346,179 @@ class FoxLoginClientTest {
             assertEquals("field_taken", error.code)
             assertEquals("username", error.details["field"])
         }
+
+    @Test
+    fun `profile - read and update with the access token`() =
+        runTest {
+            server.enqueue(locateResponse())
+            server.enqueue(jsonResponse(200, sessionJson()))
+            server.enqueue(jsonResponse(200, testJson.encodeToString(user.copy(profile = mapOf("username" to JsonPrimitive("a"))))))
+            server.enqueue(
+                jsonResponse(200, testJson.encodeToString(user.copy(name = "Ece", profile = mapOf("username" to JsonPrimitive("ece"))))),
+            )
+
+            val fox = newClient()
+            val signedOut = assertFailsWith<FoxLoginError> { fox.getProfile() }
+            assertEquals("signed_out", signedOut.code)
+            assertEquals(401, signedOut.status)
+            assertEquals(0, server.requestCount)
+
+            fox.signIn(email = "a@b.com", password = "pw")
+            assertEquals(JsonPrimitive("a"), fox.getProfile().profile?.get("username"))
+            val u = fox.updateProfile(name = "Ece", profile = mapOf("username" to "ece"))
+            assertEquals("Ece", u.name)
+            assertEquals(JsonPrimitive("ece"), fox.currentUser()?.profile?.get("username"))
+            assertEquals("Ece", (fox.authState.value as AuthState.SignedIn).user.name)
+
+            server.takeRequest() // locate
+            server.takeRequest() // sign_in
+            val get = server.takeRequest()
+            assertEquals("GET", get.method)
+            assertEquals("/v1/client/profile", get.requestUrl?.encodedPath)
+            assertEquals("Bearer at1", get.getHeader("Authorization"))
+            val patch = server.takeRequest()
+            assertEquals("PATCH", patch.method)
+            assertEquals("/v1/client/profile", patch.requestUrl?.encodedPath)
+            assertEquals("Bearer at1", patch.getHeader("Authorization"))
+            assertEquals("""{"name":"Ece","profile":{"username":"ece"}}""", patch.body.readUtf8())
+        }
+
+    /**
+     * A fake transport like the JS test's `fetch`: records `host + path` of every call and answers
+     * like two region servers (EU and TR) would. With [countries] = `{}` the app config does not
+     * map TR, so a TR sign-up first lands at EU and is answered `wrong_region`.
+     */
+    private fun regionServers(hosts: MutableList<String>, countries: String = """{"TR":"TR"}"""): OkHttpClient {
+        val tr = user.copy(id = "usr_tr_1", region = "TR", country = "TR")
+        return OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host
+                val path = req.url.encodedPath
+                hosts.add("$host$path")
+                val body = req.body?.let { b -> Buffer().also { b.writeTo(it) }.readUtf8() }.orEmpty()
+                val atTr = host.startsWith("tr.")
+                val (code, text) =
+                    when (path) {
+                        "/v1/client/app" ->
+                            200 to """{"id":"app_1","regions":{"hosts":{"EU":"https://eu.auth.foxlogin.app","TR":"https://tr.auth.foxlogin.app"},""" +
+                                """"countries":$countries,"default":"EU"}}"""
+                        "/v1/client/sign_up" ->
+                            if (atTr) {
+                                202 to """{"status":"verification_sent"}"""
+                            } else {
+                                409 to """{"error":{"code":"wrong_region","message":"x","details":{"region":"TR","host":"https://tr.auth.foxlogin.app"}}}"""
+                            }
+                        "/v1/client/sign_up/verify", "/v1/client/sign_in" ->
+                            if (atTr) {
+                                200 to testJson.encodeToString(Session(tr, "ses_3", "at3", "rt3", "Bearer", 600))
+                            } else {
+                                401 to """{"error":{"code":"invalid_credentials","message":"x"}}"""
+                            }
+                        "/v1/client/locate" -> {
+                            val r = if (body.contains(".tr\"")) "TR" else "EU"
+                            200 to """{"region":"$r","host":"https://${r.lowercase()}.auth.foxlogin.app"}"""
+                        }
+                        "/v1/client/token" -> 200 to tokenPairJson(accessToken = "at4", refreshToken = "rt4")
+                        "/v1/client/sign_out" -> 204 to ""
+                        else -> 404 to """{"error":{"code":"not_found","message":"x"}}"""
+                    }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("x")
+                    .body(text.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+    }
+
+    @Test
+    fun `multi-region - sign-up goes to the country's region, sign-in to the address's region`() =
+        runTest {
+            val hosts = mutableListOf<String>()
+            val http = regionServers(hosts)
+            val fox = FoxLoginClient(publishableKey = "pk_live_eu_x", httpClient = http)
+            assertEquals("TR", fox.regionForCountry("tr"))
+            assertEquals("EU", fox.regionForCountry("DE"))
+
+            fox.signUp(email = "ayse@anka.com.tr", password = "correct horse battery", country = "tr")
+            assertTrue("tr.auth.foxlogin.app/v1/client/sign_up" in hosts)
+            assertFalse("eu.auth.foxlogin.app/v1/client/sign_up" in hosts, "never sent to the wrong region")
+            fox.verifySignUp(email = "ayse@anka.com.tr", code = "123456")
+            assertTrue("tr.auth.foxlogin.app/v1/client/sign_up/verify" in hosts)
+            assertFalse(hosts.any { it.endsWith("/v1/client/locate") }, "the sign-up host is remembered")
+            assertEquals("TR", fox.currentUser()?.region)
+            fox.refresh()
+            assertTrue("tr.auth.foxlogin.app/v1/client/token" in hosts, "refresh at the session's region")
+            fox.signOut()
+            assertTrue("tr.auth.foxlogin.app/v1/client/sign_out" in hosts)
+            assertEquals(1, hosts.count { it.endsWith("/v1/client/app") }, "app config is cached")
+
+            val fresh = FoxLoginClient(publishableKey = "pk_live_eu_x", httpClient = http)
+            fresh.signIn(email = "ayse@anka.com.tr", password = "correct horse battery")
+            assertTrue("eu.auth.foxlogin.app/v1/client/locate" in hosts)
+            assertTrue("tr.auth.foxlogin.app/v1/client/sign_in" in hosts)
+            assertFalse("eu.auth.foxlogin.app/v1/client/sign_in" in hosts)
+            assertEquals("usr_tr_1", fresh.currentUser()?.id)
+
+            val before = hosts.size
+            val badEmail =
+                assertFailsWith<FoxLoginError> {
+                    fresh.signUp(email = "not-an-email", password = "x".repeat(10), country = "DE")
+                }
+            assertEquals("invalid_email", badEmail.code)
+            assertEquals(0, badEmail.status)
+            assertEquals("email", badEmail.details["field"])
+            val badPhone =
+                assertFailsWith<FoxLoginError> {
+                    fresh.signUp(email = "a@b.co", password = "x".repeat(10), country = "DE", profile = mapOf("phone" to "0532 123"))
+                }
+            assertEquals("invalid_field", badPhone.code)
+            assertEquals(0, badPhone.status)
+            assertEquals("phone", badPhone.details["field"])
+            assertEquals(before, hosts.size, "nothing is sent for invalid input")
+            fox.close()
+            fresh.close()
+        }
+
+    @Test
+    fun `multi-region - wrong_region sign-up is retried once at the region's host`() =
+        runTest {
+            val hosts = mutableListOf<String>()
+            val fox = FoxLoginClient(publishableKey = "pk_live_eu_x", httpClient = regionServers(hosts, countries = "{}"))
+            fox.signUp(email = "ayse@anka.com.tr", password = "correct horse battery", country = "TR")
+            assertEquals(
+                listOf("eu.auth.foxlogin.app/v1/client/sign_up", "tr.auth.foxlogin.app/v1/client/sign_up"),
+                hosts.filter { it.endsWith("/v1/client/sign_up") },
+            )
+            fox.verifySignUp(email = "ayse@anka.com.tr", code = "123456")
+            assertEquals("tr.auth.foxlogin.app/v1/client/sign_up/verify", hosts.last())
+        }
+
+    @Test
+    fun `google - the code is exchanged at fox_region`() =
+        runTest {
+            val r = parseGoogleRedirect("myapp://auth?fox_code=fx1&fox_region=tr")!!
+            assertEquals("tr", r.region)
+            server.enqueue(jsonResponse(200, sessionJson()))
+            val fox = newClient()
+            fox.exchangeGoogleCode(r.code!!, region = r.region)
+            assertEquals("/v1/client/oauth/token", server.takeRequest().requestUrl?.encodedPath)
+        }
+
+    @Test
+    fun validators() {
+        assertTrue(isValidEmail("ayse@anka.com.tr"))
+        assertFalse(isValidEmail("ayse@anka"))
+        assertFalse(isValidEmail("a b@c.de"))
+        assertFalse(isValidEmail("a@b..co"))
+        assertEquals("+905321234567", normalizePhone("+90 (532) 123-45-67"))
+        assertFalse(isValidPhone("05321234567"), "needs + and the country code")
+        assertTrue(isValidPhone("+1 415 555 2671"))
+        assertTrue(isValidUsername("ece_k"))
+        assertFalse(isValidUsername("ec"))
+        assertFalse(isValidUsername("a@b"))
+    }
 }
