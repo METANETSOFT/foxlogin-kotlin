@@ -7,6 +7,20 @@ server-side token verification and the management API use one of the Fox Login s
 
 ## Install
 
+`app.foxlogin:foxlogin-kotlin` is not on Maven Central yet. Until it is, use the
+[JitPack](https://jitpack.io/#METANETSOFT/foxlogin-kotlin) build of a release tag:
+
+```kotlin
+repositories {
+    maven("https://jitpack.io")
+}
+dependencies {
+    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.9.0")
+}
+```
+
+The Maven Central coordinates below apply once the package is published there.
+
 ### Maven
 
 ```xml
