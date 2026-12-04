@@ -13,7 +13,7 @@ server-side token verification and the management API use one of the Fox Login s
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.6.0</version>
+  <version>0.9.0</version>
 </dependency>
 ```
 
@@ -21,7 +21,7 @@ server-side token verification and the management API use one of the Fox Login s
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.6.0")
+    implementation("app.foxlogin:foxlogin-kotlin:0.9.0")
 }
 ```
 
@@ -51,6 +51,9 @@ when (val result = fox.verifySignUp(email = "jane@example.com", code = "123456")
         // ask the user for their TOTP/recovery code, then:
         val user = fox.verifyMfa(mfaToken = result.mfaToken, code = "123456") // stores the session
     }
+    is SignInResult.MfaSetupRequired -> {
+        // the application requires 2FA: see "Two-factor authentication" below
+    }
 }
 
 // ... or sign in directly — same SignInResult shape:
@@ -71,9 +74,11 @@ fox.authState.collect { state ->
 fox.signOut()
 ```
 
-`signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` all return `SignInResult`:
-`SignedIn` when no second factor is configured, or `MfaRequired` when the user has TOTP on —
-nothing is stored until `verifyMfa` succeeds.
+`signIn`, `verifySignUp`, `signInWithCode`, `confirmPasswordReset`, `signInWithSms` and the
+Google calls all return `SignInResult`: `SignedIn` when no second factor is configured,
+`MfaRequired` when the user has TOTP on (nothing is stored until `verifyMfa` succeeds), or
+`MfaSetupRequired` when the application requires 2FA and the user has none yet (nothing is
+stored until `enableTotp` succeeds).
 
 Every method on `FoxLoginClient` is a `suspend` function — call it from a coroutine (a
 `viewModelScope` on Android, or any `CoroutineScope` on the JVM). `getToken()` refreshes the
@@ -139,12 +144,67 @@ val r = parseGoogleRedirect(intent.data.toString(), expectedState = state) ?: re
 when {
     r.error != null -> showError(r.error)                     // e.g. "access_denied"
     r.countryRequired -> fox.completeGoogleSignUp(ticket = r.ticket!!, country = "TR") // ask the user
-    else -> fox.exchangeGoogleCode(r.code!!, region = r.region) // SignedIn or MfaRequired
+    r.profileRequired -> {
+        // The application requires fields Google doesn't give (r.fields, e.g. ["username"]).
+        // Ask for them (and the country when r.country is null); fix errors and send again.
+        fox.completeGoogleSignUp(
+            ticket = r.ticket!!,
+            country = r.country ?: "TR",
+            profile = mapOf("username" to "ada"),
+        )
+    }
+    else -> fox.exchangeGoogleCode(r.code!!, region = r.region) // SignedIn, MfaRequired or MfaSetupRequired
 }
 ```
 
+`completeGoogleSignUp` throws `invalid_field` (with `details["field"] == "phone"`) before
+sending anything when a `phone` in `profile` is not an international number; field errors from
+the server (`missing_field`, `invalid_field`, `field_taken`) can be fixed and sent again with
+the same ticket.
+
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
 the same in both cases.
+
+### Sign in with an SMS code
+
+```kotlin
+// Dashboard › Login settings › SMS. Users need a phone number in their profile.
+fox.sendSmsCode(phone = "+905321234567") // always CodeSentResult("code_sent")
+val result = fox.signInWithSms(phone = "+905321234567", code = "123456")
+```
+
+The number must be international (`+` and the country code); otherwise `sendSmsCode` throws
+`FoxLoginError` `invalid_field` before sending anything. The SDK asks `/v1/client/locate` which
+region has the number, so the code is sent and checked there.
+
+### Only some countries (IP check)
+
+```kotlin
+// Dashboard › Login settings › General: "Only listed countries" + IP check (sign-up, sign-in).
+val ip = fox.checkIp() // IpCheck(country = "US", signUpAllowed = false, signInAllowed = true, ipCheck = true)
+if (!ip.signUpAllowed) showMessage("Sign-up is not available in your country.")
+// The server refuses anyway with FoxLoginError code "ip_country_not_allowed" (403).
+```
+
+### Two-factor authentication
+
+```kotlin
+// The signed-in user turns 2FA on in their settings:
+val setup = fox.setupTotp()                       // show setup.otpauthUrl as a QR code
+val enabled = fox.enableTotp(code = "123456")     // first code from the app; show enabled.recoveryCodes once
+fox.disableTotp(code = "654321")
+
+// Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA sets it
+// up during sign-in, before getting a session.
+val r = fox.signIn(email = "jane@example.com", password = "s3cret!")
+if (r is SignInResult.MfaSetupRequired) {
+    val qr = fox.setupTotp(mfaToken = r.mfaToken)
+    val done = fox.enableTotp(code = "123456", mfaToken = r.mfaToken) // signed in: done.user
+}
+```
+
+`recoveryCodes` is empty when the application turned recovery codes off. Without a session (and
+without an `mfaToken`) the 2FA calls throw `FoxLoginError` `signed_out` (401).
 
 ### Sign-up fields
 

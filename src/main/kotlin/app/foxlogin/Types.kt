@@ -63,16 +63,68 @@ public sealed interface AuthState {
 
 /**
  * Result of a sign-in step ([FoxLoginClient.signIn], [FoxLoginClient.verifySignUp],
- * [FoxLoginClient.signInWithCode], [FoxLoginClient.confirmPasswordReset]): either the user signed
- * in directly, or a second factor ([FoxLoginClient.verifyMfa]) is required to finish. Nothing is
- * stored for [MfaRequired].
+ * [FoxLoginClient.signInWithCode], [FoxLoginClient.confirmPasswordReset],
+ * [FoxLoginClient.signInWithSms], Google): the user signed in directly, or a second factor is
+ * needed to finish. Nothing is stored for [MfaRequired] and [MfaSetupRequired].
  */
 public sealed class SignInResult {
+    /** Done: the session is stored. */
     public data class SignedIn(val user: User) : SignInResult()
+
+    /** Ask for the 6-digit (or recovery) code, then call [FoxLoginClient.verifyMfa]. */
     public data class MfaRequired(val mfaToken: String) : SignInResult()
+
+    /**
+     * The application requires two-factor authentication and this user has none yet: show the
+     * QR code from [FoxLoginClient.setupTotp] (with [mfaToken]), then
+     * [FoxLoginClient.enableTotp] (with [mfaToken]) signs in.
+     */
+    public data class MfaSetupRequired(val mfaToken: String) : SignInResult()
 }
 
-/** Raw shape of a sign-in-step response: either a full [Session], or `{"status":"mfa_required","mfa_token"}`. */
+/** Answer of [FoxLoginClient.setupTotp]: the secret and an `otpauth://` URL to show as a QR code. */
+@Serializable
+public data class TotpSetup(
+    val secret: String,
+    @SerialName("otpauth_url") val otpauthUrl: String,
+)
+
+/**
+ * Answer of [FoxLoginClient.enableTotp]: the one-time [recoveryCodes] (empty when the application
+ * turned them off; show them once) and, when a waiting sign-in was finished with an `mfaToken`,
+ * the signed-in [user] (otherwise `null`).
+ */
+public data class TotpEnabled(
+    val recoveryCodes: List<String>,
+    val user: User?,
+)
+
+/** Raw shape of `/v1/client/mfa/totp/enable`: recovery codes, plus a session during a sign-in. */
+@Serializable
+internal data class TotpEnableResponse(
+    @SerialName("recovery_codes") val recoveryCodes: List<String>? = null,
+    val user: User? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("access_token") val accessToken: String? = null,
+    @SerialName("refresh_token") val refreshToken: String? = null,
+    @SerialName("token_type") val tokenType: String? = null,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+)
+
+/**
+ * Answer of [FoxLoginClient.checkIp]: the visitor's IP [country] (`null` when unknown) and whether
+ * the application lets them sign up / sign in from there. [ipCheck] tells whether the application
+ * checks the IP country at all.
+ */
+@Serializable
+public data class IpCheck(
+    val country: String? = null,
+    @SerialName("sign_up_allowed") val signUpAllowed: Boolean,
+    @SerialName("sign_in_allowed") val signInAllowed: Boolean,
+    @SerialName("ip_check") val ipCheck: Boolean,
+)
+
+/** Raw shape of a sign-in-step response: either a full [Session], or `{"status":"mfa_required"|"mfa_setup_required","mfa_token"}`. */
 @Serializable
 internal data class SignInResponse(
     val status: String? = null,
@@ -176,7 +228,8 @@ public data class AppConfig(
 
 /**
  * The query of the page Google sign-in returned to, read by [parseGoogleRedirect]. Exactly one of
- * [code], [ticket] or [error] is set.
+ * [code], [ticket] or [error] is set. With a [ticket], [status] is `country_required` or
+ * `profile_required`.
  */
 public data class GoogleRedirect(
     /** `fox_code`: pass to [FoxLoginClient.exchangeGoogleCode]. */
@@ -189,7 +242,22 @@ public data class GoogleRedirect(
     val state: String? = null,
     /** `fox_region` (`eu`, `tr`): the region that issued [code]; pass it to [FoxLoginClient.exchangeGoogleCode]. */
     val region: String? = null,
+    /** `fox_status`: `country_required` or `profile_required` for a new user, otherwise `null`. */
+    val status: String? = null,
+    /**
+     * `fox_fields` with `profile_required`: the application's required fields Google doesn't
+     * give (e.g. `["username", "phone"]`). Empty otherwise.
+     */
+    val fields: List<String> = emptyList(),
+    /** `fox_country` with `profile_required`: the country already known, or `null` (ask for it too). */
+    val country: String? = null,
 ) {
-    /** A new user whose country is needed. */
-    val countryRequired: Boolean get() = ticket != null
+    /** A new user whose country is needed: ask for it, then call [FoxLoginClient.completeGoogleSignUp]. */
+    val countryRequired: Boolean get() = ticket != null && status != "profile_required"
+
+    /**
+     * A new user who must fill in the application's required [fields] (and the country when
+     * [country] is `null`) before [FoxLoginClient.completeGoogleSignUp].
+     */
+    val profileRequired: Boolean get() = ticket != null && status == "profile_required"
 }

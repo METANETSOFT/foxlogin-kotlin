@@ -6,7 +6,7 @@
 
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.6.0</version>
+  <version>0.9.0</version>
   <packaging>jar</packaging>
 
   <name>Fox Login Kotlin SDK</name>

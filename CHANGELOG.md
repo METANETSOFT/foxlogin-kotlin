@@ -2,6 +2,28 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.9.0 — 2026-12-04
+
+Covers the JS SDK 0.7.0–0.9.0 additions (this SDK goes from 0.6.0 straight to 0.9.0).
+
+- Two-factor: `setupTotp(mfaToken?)` → `TotpSetup(secret, otpauthUrl)`,
+  `enableTotp(code, mfaToken?)` → `TotpEnabled(recoveryCodes, user)`, `disableTotp(code)`. They
+  use the session's access token, or the `mfaToken` during a sign-in. Sign-in results gain
+  `SignInResult.MfaSetupRequired(mfaToken)` (application policy "required");
+  `enableTotp(code, mfaToken)` then stores the session like `verifyMfa`. `recoveryCodes` is empty
+  when the application turned them off. **Note:** `SignInResult` has a new subclass, so an
+  exhaustive `when` over it needs a new branch.
+- Google: `parseGoogleRedirect` reads `fox_status=profile_required` (`GoogleRedirect.profileRequired`,
+  `fields` from `fox_fields`, `country` from `fox_country`). `completeGoogleSignUp(ticket,
+  country?, profile?)`: `country` is optional when the redirect carried one; a malformed `phone`
+  in `profile` throws `invalid_field` before sending.
+- `checkIp()` → `IpCheck(country, signUpAllowed, signInAllowed, ipCheck)`: the visitor's IP
+  country and whether the application allows sign-up / sign-in from there. The server refuses
+  with `ip_country_not_allowed` (403).
+- SMS sign-in: `sendSmsCode(phone)` (validates and normalizes the number, `invalid_field`
+  otherwise) and `signInWithSms(phone, code)`, sent to the region of the user with that number
+  (`/v1/client/locate` by phone, cached).
+
 ## 0.6.0 — 2026-12-04
 
 This SDK skipped 0.5.0; its additions (`getProfile`, `updateProfile`) ship here.

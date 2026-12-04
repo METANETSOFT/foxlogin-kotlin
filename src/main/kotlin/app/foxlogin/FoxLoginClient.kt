@@ -46,6 +46,9 @@ public fun regionFromPublishableKey(key: String): String {
 /**
  * Reads the URL Google sign-in returned to (e.g. `myapp://auth?fox_code=…&state=…`). Returns
  * `null` when [url] is not a Fox Login return (no `fox_code`, `fox_status` or `fox_error`).
+ * A new user may need the country first ([GoogleRedirect.countryRequired]) or the application's
+ * required fields ([GoogleRedirect.profileRequired], with `fields` and maybe `country`); then
+ * call [FoxLoginClient.completeGoogleSignUp].
  *
  * When you passed a `state` to [FoxLoginClient.googleSignInUrl], pass the same value as
  * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`.
@@ -68,7 +71,18 @@ public fun parseGoogleRedirect(url: String, expectedState: String? = null): Goog
         )
     }
     q["fox_error"]?.let { return GoogleRedirect(error = it, state = q["state"]) }
-    if (q["fox_status"] == "country_required") return GoogleRedirect(ticket = q["fox_ticket"] ?: "", state = q["state"])
+    if (q["fox_status"] == "country_required") {
+        return GoogleRedirect(ticket = q["fox_ticket"] ?: "", state = q["state"], status = "country_required")
+    }
+    if (q["fox_status"] == "profile_required") {
+        return GoogleRedirect(
+            ticket = q["fox_ticket"] ?: "",
+            state = q["state"],
+            status = "profile_required",
+            fields = (q["fox_fields"] ?: "").split(',').filter { it.isNotEmpty() },
+            country = q["fox_country"]?.takeIf { it.isNotEmpty() },
+        )
+    }
     return GoogleRedirect(code = q["fox_code"], state = q["state"], region = q["fox_region"]?.takeIf { it.isNotEmpty() })
 }
 
@@ -268,6 +282,27 @@ public class FoxLoginClient(
         return host
     }
 
+    /** The region host of the user with this phone number (SMS sign-in); cached like addresses. */
+    private suspend fun hostForPhone(phone: String): String {
+        val k = "phone:${normalizePhone(phone) ?: phone.trim()}"
+        emailHosts[k]?.let { return it }
+        val body = buildJsonObject { put("phone", phone) }.toString()
+        val r =
+            try {
+                post("/v1/client/locate", body) { json.decodeFromString<LocateResponse>(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FoxLoginError) {
+                if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
+                return baseUrl
+            } catch (_: Exception) {
+                return baseUrl
+            }
+        val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
+        emailHosts[k] = host
+        return host
+    }
+
     private suspend fun sessionHost(): String {
         val s = session ?: return baseUrl
         return s.host ?: hostOf(s.user.region)
@@ -283,6 +318,17 @@ public class FoxLoginClient(
         val body = buildJsonObject { put("field", field); put("value", value) }.toString()
         return post("/v1/client/check", body) { json.decodeFromString<Availability>(it) }
     }
+
+    /**
+     * The visitor's IP country and whether the application lets them sign up / sign in from
+     * there (dashboard: Login settings › General › only listed countries + IP check). Use it to
+     * explain before the form; the server enforces it anyway (`ip_country_not_allowed`, 403).
+     * [IpCheck.country] is `null` when unknown.
+     */
+    public suspend fun checkIp(): IpCheck =
+        http.get("$baseUrl/v1/client/ip", mapOf("X-Fox-Publishable-Key" to key)) {
+            json.decodeFromString<IpCheck>(it)
+        }
 
     /**
      * Always resolves to `verification_sent`, also when [email] already has an account. [country]
@@ -377,6 +423,25 @@ public class FoxLoginClient(
     }
 
     /**
+     * SMS sign-in, step 1: sends a 6-digit code to the user with this [phone] number
+     * (international format, e.g. `+905321234567`). Always resolves to `code_sent`, also when no
+     * account has the number. Needs SMS sign-in turned on for the application. A number that is
+     * not international throws [FoxLoginError] `invalid_field` (status 0) before anything is sent.
+     */
+    public suspend fun sendSmsCode(phone: String): CodeSentResult {
+        val normalized = normalizePhone(phone) ?: throw invalidPhone()
+        val body = buildJsonObject { put("phone", normalized) }.toString()
+        return post("/v1/client/sign_in/sms", body, hostForPhone(normalized)) { json.decodeFromString<CodeSentResult>(it) }
+    }
+
+    /** SMS sign-in, step 2: the [code] from the SMS signs the user in (or asks for 2FA). */
+    public suspend fun signInWithSms(phone: String, code: String): SignInResult {
+        val normalized = normalizePhone(phone) ?: phone
+        val body = buildJsonObject { put("phone", normalized); put("code", code) }.toString()
+        return completeSignIn("/v1/client/sign_in/sms/verify", body, hostForPhone(normalized))
+    }
+
+    /**
      * The URL that starts Google sign-in; open it in a browser (a Custom Tab on Android).
      * [redirectUri] must be one of the application's redirect URLs. Fox Login picks the Google
      * app itself (its own, or the application's own when set up in the dashboard), so the URL is
@@ -403,9 +468,27 @@ public class FoxLoginClient(
         return completeSignIn("/v1/client/oauth/token", body, host)
     }
 
-    /** New Google user ([GoogleRedirect.countryRequired]): creates the account in [country] and signs in. */
-    public suspend fun completeGoogleSignUp(ticket: String, country: String): SignInResult {
-        val body = buildJsonObject { put("ticket", ticket); put("country", country) }.toString()
+    /**
+     * New Google user ([GoogleRedirect.countryRequired] or [GoogleRedirect.profileRequired]):
+     * creates the account and signs in. [country] is needed unless the redirect carried one
+     * ([GoogleRedirect.country]); [profile] holds the required fields from `profile_required`
+     * (and optional ones). Field errors (`missing_field`, `invalid_field`, `field_taken`) can be
+     * fixed and sent again with the same [ticket]. A `phone` in [profile] that is not an
+     * international number throws `invalid_field` (status 0) before anything is sent.
+     */
+    public suspend fun completeGoogleSignUp(
+        ticket: String,
+        country: String? = null,
+        profile: Map<String, Any?>? = null,
+    ): SignInResult {
+        val phone = profile?.get("phone")
+        if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) throw invalidPhone()
+        val body =
+            buildJsonObject {
+                put("ticket", ticket)
+                if (country != null) put("country", country)
+                if (profile != null) put("profile", toJsonElement(profile))
+            }.toString()
         return completeSignIn("/v1/client/oauth/complete", body)
     }
 
@@ -420,16 +503,76 @@ public class FoxLoginClient(
     }
 
     /**
+     * Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code.
+     * For the signed-in user, or with [mfaToken] from [SignInResult.MfaSetupRequired] during a
+     * sign-in in an application that requires 2FA. Not active until [enableTotp].
+     */
+    public suspend fun setupTotp(mfaToken: String? = null): TotpSetup =
+        mfaCall("/v1/client/mfa/totp/setup", emptyMap(), mfaToken) { json.decodeFromString<TotpSetup>(it) }
+
+    /**
+     * Turns 2FA on with the first [code] from the authenticator app. Returns the one-time recovery
+     * codes (empty when the application turned them off) — show them once. With [mfaToken] the
+     * waiting sign-in finishes too: the session is stored and [TotpEnabled.user] is the
+     * signed-in user.
+     */
+    public suspend fun enableTotp(code: String, mfaToken: String? = null): TotpEnabled {
+        val r = mfaCall("/v1/client/mfa/totp/enable", mapOf("code" to code), mfaToken) { json.decodeFromString<TotpEnableResponse>(it) }
+        var user: User? = null
+        if (mfaToken != null && r.user != null && r.accessToken != null) {
+            val host = mfaHosts[mfaToken] ?: baseUrl
+            mfaHosts.remove(mfaToken)
+            val tokens =
+                TokenPair(
+                    sessionId = requireNotNull(r.sessionId),
+                    accessToken = r.accessToken,
+                    refreshToken = requireNotNull(r.refreshToken),
+                    tokenType = r.tokenType ?: "Bearer",
+                    expiresIn = requireNotNull(r.expiresIn),
+                )
+            save(r.user, tokens, host)
+            user = r.user
+        }
+        return TotpEnabled(recoveryCodes = r.recoveryCodes ?: emptyList(), user = user)
+    }
+
+    /** Turns 2FA off for the signed-in user; needs a current [code] (or a recovery code). */
+    public suspend fun disableTotp(code: String) {
+        mfaCall<Unit>("/v1/client/mfa/totp/disable", mapOf("code" to code), null) { }
+    }
+
+    /** A 2FA call with the access token, or (during a sign-in) with the setup `mfaToken` in the body. */
+    private suspend fun <T> mfaCall(path: String, fields: Map<String, String>, mfaToken: String?, decode: (String) -> T): T {
+        if (mfaToken != null) {
+            val body =
+                buildJsonObject {
+                    for ((k, v) in fields) put(k, v)
+                    put("mfa_token", mfaToken)
+                }.toString()
+            return post(path, body, mfaHosts[mfaToken] ?: baseUrl, decode)
+        }
+        val token = getToken() ?: throw signedOut()
+        val body = buildJsonObject { for ((k, v) in fields) put(k, v) }.toString()
+        return http.post(
+            url = "${sessionHost()}$path",
+            headers = mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $token"),
+            body = body,
+            decode = decode,
+        )
+    }
+
+    /**
      * Posts a sign-in-shaped request and interprets the response: either a [Session] (stored,
-     * [SignInResult.SignedIn] returned) or `{"status":"mfa_required","mfa_token"}` (nothing
-     * stored, [SignInResult.MfaRequired] returned).
+     * [SignInResult.SignedIn] returned) or `{"status":"mfa_required"|"mfa_setup_required",
+     * "mfa_token"}` (nothing stored, [SignInResult.MfaRequired] / [SignInResult.MfaSetupRequired]
+     * returned).
      */
     private suspend fun completeSignIn(path: String, body: String, host: String = baseUrl): SignInResult {
         val r = post(path, body, host) { json.decodeFromString<SignInResponse>(it) }
-        if (r.status == "mfa_required") {
+        if (r.status == "mfa_required" || r.status == "mfa_setup_required") {
             val mfaToken = requireNotNull(r.mfaToken)
             mfaHosts[mfaToken] = host
-            return SignInResult.MfaRequired(mfaToken)
+            return if (r.status == "mfa_required") SignInResult.MfaRequired(mfaToken) else SignInResult.MfaSetupRequired(mfaToken)
         }
         val user = requireNotNull(r.user)
         val tokens =
@@ -529,6 +672,14 @@ public class FoxLoginClient(
         updateStoredUser(user)
         return user
     }
+
+    private fun invalidPhone(): FoxLoginError =
+        FoxLoginError(
+            status = 0,
+            code = "invalid_field",
+            message = "phone: an international number such as +905321234567.",
+            details = mapOf("field" to "phone"),
+        )
 
     private fun signedOut(): FoxLoginError =
         FoxLoginError(status = 401, code = "signed_out", message = "Sign in first.", retryable = false)

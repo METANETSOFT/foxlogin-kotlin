@@ -521,4 +521,168 @@ class FoxLoginClientTest {
         assertFalse(isValidUsername("ec"))
         assertFalse(isValidUsername("a@b"))
     }
+
+    @Test
+    fun `2FA required by the application - setup and enable with the mfaToken finish the sign-in`() =
+        runTest {
+            server.enqueue(locateResponse())
+            server.enqueue(jsonResponse(200, """{"status":"mfa_setup_required","mfa_token":"mfa_s1"}"""))
+            server.enqueue(jsonResponse(200, """{"secret":"ABC","otpauth_url":"otpauth://totp/x"}"""))
+            val session = sessionJson(accessToken = "at9", refreshToken = "rt9")
+            server.enqueue(jsonResponse(200, """{"recovery_codes":[],""" + session.removePrefix("{")))
+            server.enqueue(MockResponse().setResponseCode(204))
+
+            val fox = newClient()
+            val r = fox.signIn(email = "a@b.com", password = "pw")
+            assertEquals(SignInResult.MfaSetupRequired("mfa_s1"), r)
+            assertEquals(AuthState.SignedOut, fox.authState.value)
+
+            assertEquals(TotpSetup(secret = "ABC", otpauthUrl = "otpauth://totp/x"), fox.setupTotp(mfaToken = "mfa_s1"))
+            val done = fox.enableTotp(code = "123456", mfaToken = "mfa_s1")
+            assertEquals(emptyList(), done.recoveryCodes)
+            assertEquals("usr_eu_1", done.user?.id)
+            assertEquals("at9", fox.getToken())
+
+            // Signed in: the same calls use the access token.
+            fox.disableTotp(code = "654321")
+
+            server.takeRequest() // locate
+            server.takeRequest() // sign_in
+            val setup = server.takeRequest()
+            assertEquals("/v1/client/mfa/totp/setup", setup.requestUrl?.encodedPath)
+            assertEquals("""{"mfa_token":"mfa_s1"}""", setup.body.readUtf8())
+            assertNull(setup.getHeader("Authorization"))
+            val enable = server.takeRequest()
+            assertEquals("/v1/client/mfa/totp/enable", enable.requestUrl?.encodedPath)
+            assertEquals("""{"code":"123456","mfa_token":"mfa_s1"}""", enable.body.readUtf8())
+            val disable = server.takeRequest()
+            assertEquals("/v1/client/mfa/totp/disable", disable.requestUrl?.encodedPath)
+            assertEquals("Bearer at9", disable.getHeader("Authorization"))
+            assertEquals("pk_live_eu_x", disable.getHeader("X-Fox-Publishable-Key"))
+            assertEquals("""{"code":"654321"}""", disable.body.readUtf8())
+        }
+
+    @Test
+    fun `2FA calls without a session throw signed_out`() =
+        runTest {
+            val fox = newClient()
+            assertEquals("signed_out", assertFailsWith<FoxLoginError> { fox.setupTotp() }.code)
+            assertEquals("signed_out", assertFailsWith<FoxLoginError> { fox.disableTotp(code = "1") }.code)
+            assertEquals(0, server.requestCount)
+        }
+
+    @Test
+    fun `google - profile_required carries the fields and completeGoogleSignUp sends them`() =
+        runTest {
+            val r = parseGoogleRedirect("myapp://auth?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=DE")!!
+            assertTrue(r.profileRequired)
+            assertFalse(r.countryRequired)
+            assertEquals("fxc_2", r.ticket)
+            assertEquals(listOf("username", "phone"), r.fields)
+            assertEquals("DE", r.country)
+            val noCountry = parseGoogleRedirect("myapp://auth?fox_status=profile_required&fox_ticket=fxc_3&fox_fields=username")!!
+            assertNull(noCountry.country)
+            assertEquals(listOf("username"), noCountry.fields)
+
+            val fox = newClient()
+            val bad =
+                assertFailsWith<FoxLoginError> {
+                    fox.completeGoogleSignUp(ticket = "fxc_2", profile = mapOf("username" to "ada", "phone" to "0532"))
+                }
+            assertEquals("invalid_field", bad.code)
+            assertEquals(0, server.requestCount, "nothing is sent for an invalid phone")
+
+            server.enqueue(
+                jsonResponse(
+                    200,
+                    testJson.encodeToString(
+                        Session(
+                            user = user.copy(profile = mapOf("username" to JsonPrimitive("ada"))),
+                            sessionId = "ses_1",
+                            accessToken = "at5",
+                            refreshToken = "rt5",
+                            expiresIn = 600,
+                        ),
+                    ),
+                ),
+            )
+            val s = fox.completeGoogleSignUp(ticket = "fxc_2", profile = mapOf("username" to "ada", "phone" to "+905321112233"))
+            assertEquals("ada", ((s as SignInResult.SignedIn).user.profile?.get("username") as JsonPrimitive).content)
+            assertEquals(
+                """{"ticket":"fxc_2","profile":{"username":"ada","phone":"+905321112233"}}""",
+                server.takeRequest().body.readUtf8(),
+            )
+            assertEquals("at5", fox.getToken())
+        }
+
+    @Test
+    fun `checkIp reads the IP country decision`() =
+        runTest {
+            server.enqueue(jsonResponse(200, """{"country":"US","sign_up_allowed":false,"sign_in_allowed":true,"ip_check":true}"""))
+            val fox = newClient()
+            assertEquals(IpCheck(country = "US", signUpAllowed = false, signInAllowed = true, ipCheck = true), fox.checkIp())
+            val req = server.takeRequest()
+            assertEquals("GET", req.method)
+            assertEquals("/v1/client/ip", req.requestUrl?.encodedPath)
+            assertEquals("pk_live_eu_x", req.getHeader("X-Fox-Publishable-Key"))
+        }
+
+    @Test
+    fun `SMS sign-in - locate by phone, send, verify`() =
+        runTest {
+            val calls = mutableListOf<Pair<String, String>>()
+            val tr = user.copy(id = "usr_tr_1", region = "TR", country = "TR")
+            val http =
+                OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val req = chain.request()
+                        val path = req.url.encodedPath
+                        val body = req.body?.let { b -> Buffer().also { b.writeTo(it) }.readUtf8() }.orEmpty()
+                        calls.add("${req.url.host}$path" to body)
+                        val (code, text) =
+                            when (path) {
+                                "/v1/client/app" -> 200 to """{"id":"app_1"}"""
+                                "/v1/client/locate" ->
+                                    if (body.contains("+905321234567")) {
+                                        200 to """{"region":"TR","host":"https://tr.auth.foxlogin.app"}"""
+                                    } else {
+                                        200 to """{"region":"EU","host":"https://eu.auth.foxlogin.app"}"""
+                                    }
+                                "/v1/client/sign_in/sms" -> 202 to """{"status":"code_sent"}"""
+                                "/v1/client/sign_in/sms/verify" ->
+                                    if (body.contains("\"123456\"")) {
+                                        200 to testJson.encodeToString(Session(tr, "ses_3", "at3", "rt3", "Bearer", 600))
+                                    } else {
+                                        401 to """{"error":{"code":"invalid_code","message":"x"}}"""
+                                    }
+                                else -> 404 to """{"error":{"code":"not_found","message":"x"}}"""
+                            }
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(code)
+                            .message("x")
+                            .body(text.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    .build()
+            val fox = FoxLoginClient(publishableKey = "pk_live_eu_x", httpClient = http)
+
+            val bad = assertFailsWith<FoxLoginError> { fox.sendSmsCode(phone = "0532") }
+            assertEquals("invalid_field", bad.code)
+            assertEquals("phone", bad.details["field"])
+            assertTrue(calls.isEmpty(), "nothing is sent for an invalid phone")
+
+            assertEquals(CodeSentResult("code_sent"), fox.sendSmsCode(phone = "+90 532 123 45 67"))
+            assertEquals("eu.auth.foxlogin.app/v1/client/locate" to """{"phone":"+905321234567"}""", calls[0])
+            assertEquals("tr.auth.foxlogin.app/v1/client/sign_in/sms" to """{"phone":"+905321234567"}""", calls[1])
+
+            val r = fox.signInWithSms(phone = "+905321234567", code = "123456")
+            assertTrue(r is SignInResult.SignedIn)
+            assertEquals("at3", fox.getToken())
+            assertEquals(1, calls.count { it.first.endsWith("/v1/client/locate") }, "the phone's host is cached")
+            assertTrue(calls.any { it.first == "tr.auth.foxlogin.app/v1/client/sign_in/sms/verify" })
+            assertEquals("TR", fox.currentUser()?.region)
+            fox.close()
+        }
 }
