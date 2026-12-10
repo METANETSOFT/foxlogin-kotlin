@@ -67,10 +67,24 @@ Rules:
 
 - Fetch the JWKS from `https://api.foxlogin.app/.well-known/jwks.json` (option `jwksUrl`),
   cache it (default 1 hour), refetch once on an unknown `kid`.
-- Algorithm **EdDSA (Ed25519) only**; reject anything else (`alg: none`, HS256, RS256…).
+- Algorithms **EdDSA (Ed25519)** and, since contract 0.10, **ML-DSA-44** (FIPS 204, JOSE per
+  RFC 9964; JWK `kty: "AKP"`, public key in `pub`, 1,312 bytes; signature 2,420 bytes over
+  `base64url(header).base64url(payload)`, pure ML-DSA with an empty context). Reject anything
+  else (`alg: none`, HS256, RS256…).
+- **Pick the key by the token's `kid`**, then refuse the token unless its `alg` equals the
+  algorithm of that key and the key has that algorithm's shape (`OKP`/`Ed25519`/`x`, or
+  `AKP`/`ML-DSA-44`/`pub`). A token never chooses the algorithm it is checked with. A token
+  without `kid` is refused.
+- An SDK whose language has no maintained ML-DSA implementation (or whose runtime lacks it)
+  **fails closed**: an ML-DSA-44 token is `invalid_token` with a message that says ML-DSA-44 is
+  not available. It never skips the signature check. ML-DSA is never hand-written in an SDK.
 - Check `iss == "https://api.foxlogin.app"`, `exp` (with 60 s leeway), optional
   `applicationId` must equal claim `app`.
 - Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object), `iat`, `exp`.
+  Since contract 0.10 also, all optional: `amr` (array of `pwd`, `otp`, `sms`, `google`,
+  `passkey`, `totp`, `recovery`, `mfa`), `auth_time` (Unix seconds; moved by a step-up, kept by a
+  refresh), `mfa` (bool, missing = false), `mfa_time`, and `email` + `email_verified` when the
+  application turns `token.email_claims` on. Verifiers accept tokens without them.
 
 ### Management client — `Authorization: Bearer sk_live_…` or `fk_live_…`
 
@@ -99,6 +113,56 @@ with a secret key), `403 missing_scope`, or `404 not_found` for another applicat
 
 Errors → the same `FoxLoginError`. `503` responses carry `Retry-After`. With a secret key,
 `applications.list()` returns only its own application.
+
+## Since SDK contract 0.10
+
+All additions; nothing above changes its meaning. Names are the JavaScript ones.
+
+### Client
+
+| Method | HTTP | Notes |
+|---|---|---|
+| `startSignUp({email, country})` | `POST /v1/client/sign_up/start` | `202 verification_sent`; host of the country's region, follows one `409 wrong_region` |
+| `checkSignUpCode({email, code})` | `POST /v1/client/sign_up/code` | `200 {"status":"code_valid"}`; the host that sent the code |
+| `completeSignUp({email, code, password, name?, profile?})` | `POST /v1/client/sign_up/complete` | Session |
+| `startPasswordReset({email, redirectUrl?})` | `POST /v1/client/password_reset` | body `redirect_url`; `code_sent` or `link_sent` |
+| `checkPasswordResetLink({token})` | `POST /v1/client/password_reset/link/check` | host of the region in the token (`prt_tr_…`); `{"status":"valid"}` |
+| `confirmPasswordResetLink({token, password})` | `POST /v1/client/password_reset/link/confirm` | sign-in result |
+| `stepUp({password} or {code})` | `POST /v1/client/step_up` (Bearer) | returns `auth_time`, `amr`, `mfa`; the SDK replaces the stored access token and its expiry, keeps the refresh token |
+| `lookupInvitation({token})` | `POST /v1/client/invitations/lookup` | host of the region in the token (`fit_tr_…`), follows one `wrong_region` |
+| `acceptInvitation({token, password?, name?, profile?})` | `POST /v1/client/invitations/accept` | sign-in result |
+| `oauthSignInUrl({provider, redirectUri, state?, country?})` | `GET /v1/oauth/{provider}/start` | `google`, `microsoft`, `github`, `apple`; the return is handled like Google's |
+| `sendMagicLink({email, redirectUri})` | `POST /v1/client/sign_in/magic_link` | body `redirect_uri`; `202 link_sent` |
+| `signInWithMagicLink({token, region?})` | `POST /v1/client/sign_in/magic_link/verify` | `fox_magic` and `fox_region` of the link; no state check (the link may open elsewhere) |
+| `sendMfaSmsCode({mfaToken})` | `POST /v1/client/sign_in/mfa/sms` | then `verifyMfa({mfaToken, code, factor: "sms"})` (`factor` is sent only when given) |
+| `setupSmsMfa({phone, mfaToken?})`, `enableSmsMfa({code, mfaToken?})` | `POST /v1/client/mfa/sms/setup`, `…/enable` | Bearer, or `mfa_token` in the body during `mfa_setup_required`; enable with `mfa_token` also returns the session |
+| `sendSmsMfaCode()`, `removeSmsMfa({code})` | `POST /v1/client/mfa/sms/send`, `…/remove` | Bearer |
+| `startPasskeyRegistration()`, `finishPasskeyRegistration({passkeyToken, credential, name?})` | `POST /v1/client/passkeys/register/start`, `…/finish` | Bearer; `{passkey_token, options, expires_in}` then the Passkey |
+| `listPasskeys()`, `renamePasskey({id, name})`, `deletePasskey({id})` | `GET /v1/client/passkeys`, `PATCH`/`DELETE /v1/client/passkeys/{id}` | Bearer |
+| `startPasskeySignIn()`, `finishPasskeySignIn({passkeyToken, credential})` | `POST /v1/client/sign_in/passkey`, `…/verify` | no email; entry host; Session |
+| `startPasskeyMfa({mfaToken})`, `finishPasskeyMfa({mfaToken, passkeyToken, credential})` | `POST /v1/client/sign_in/mfa/passkey`, `…/verify` | when `factors` has `passkey` |
+| `hostedSignInUrl({redirectUri, state, codeChallenge, locale?, page?})` | `GET /hosted/sign-in` (`sign-up`, `reset-password`) | `code_challenge_method=S256`; `createPkce()` makes the verifier (43-128 unreserved characters) and its challenge |
+| `exchangeHostedCode({code, codeVerifier, redirectUri, region?})` | `POST /v1/client/hosted/token` on the host of `fox_region` | body `code`, `code_verifier`, `redirect_uri`; the SDK compares `state` first where it keeps it |
+| `hostedSignOutUrl({redirectUri, state?, locale?})` | `GET /hosted/sign-out` on the session's region host | `session_id` of the current session |
+
+`mfa_required` and `mfa_setup_required` may carry `factors` (`totp`, `sms`, `passkey`). SDKs for
+platforms with a WebAuthn API may add helpers that run the prompt (`registerPasskey`,
+`signInWithPasskey`, `verifyMfaWithPasskey`); the others expose only the start/finish pairs and the
+application passes the platform's credential JSON through.
+
+### Management client
+
+| Method | HTTP |
+|---|---|
+| `users.batch(appId, ids)` | `POST /v1/applications/{appId}/users/batch` → `{data, not_found, regions_unavailable, partial}` |
+| `users.listPasskeys(appId, userId)`, `users.deletePasskey(appId, userId, passkeyId)` | `GET …/users/{userId}/passkeys`, `DELETE …/passkeys/{passkeyId}` |
+| `invitations.create(appId, input)`, `.bulk`, `.list`, `.get`, `.revoke`, `.resend` | `POST`/`GET …/invitations`, `POST …/invitations/bulk`, `GET …/invitations/{id}`, `POST …/{id}/revoke`, `POST …/{id}/resend` |
+| `providers.list(appId)`, `.get(appId, provider)`, `.update(appId, provider, input)` | `GET …/providers`, `GET`/`PUT …/providers/{provider}` |
+
+### Server helper
+
+`requireFreshAuth(claims, {maxAge?, mfa?, mfaMaxAge?})` raises `step_up_required` (status 403,
+`details.factor` `password` or `mfa`) unless `auth_time` / `mfa` / `mfa_time` are recent enough.
 
 ## Packaging
 

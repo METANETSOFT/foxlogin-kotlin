@@ -56,18 +56,27 @@ internal class HttpSupport(private val httpClient: OkHttpClient) {
         decode: (String) -> T,
     ): T = send(url, headers, body, method = "PATCH", decode = decode)
 
-    private suspend fun <T> send(
+    /**
+     * Sends [method] with [body] (already-encoded JSON, or `null`) to [url]. An empty answer
+     * (204 or no body) returns [emptyValue] when given, `Unit` otherwise.
+     */
+    suspend fun <T> send(
         url: String,
         headers: Map<String, String>,
         body: String?,
         method: String,
+        emptyValue: T? = null,
         decode: (String) -> T,
     ): T = withContext(Dispatchers.IO) {
         val requestBuilder = Request.Builder().url(url)
         requestBuilder.addHeader("Accept", "application/json")
         if (body != null) requestBuilder.addHeader("Content-Type", "application/json")
         for ((k, v) in headers) requestBuilder.addHeader(k, v)
-        if (method == "GET") requestBuilder.get() else requestBuilder.method(method, (body ?: "").toRequestBody(JSON_MEDIA_TYPE))
+        when {
+            method == "GET" -> requestBuilder.get()
+            method == "DELETE" && body == null -> requestBuilder.delete()
+            else -> requestBuilder.method(method, (body ?: "").toRequestBody(JSON_MEDIA_TYPE))
+        }
 
         val response: Response =
             try {
@@ -88,7 +97,7 @@ internal class HttpSupport(private val httpClient: OkHttpClient) {
             }
             if (resp.code == 204 || text.isBlank()) {
                 @Suppress("UNCHECKED_CAST")
-                Unit as T
+                emptyValue ?: (Unit as T)
             } else {
                 decode(text)
             }

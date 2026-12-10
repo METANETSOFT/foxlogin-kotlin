@@ -2,6 +2,51 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.10.0-beta.1 — 2026-12-10
+
+Pre-release for SDK contract 0.10 (client parts; see `SDK-SPEC.md`).
+
+- Sign-up in steps: `startSignUp(email, country)` (region of the country, follows one
+  `wrong_region`), `checkSignUpCode(email, code)`, `completeSignUp(email, code, password, name?,
+  profile?)`.
+- Password reset by link: `startPasswordReset(email, redirectUrl?)` sends `redirect_url`;
+  `checkPasswordResetLink(token)` and `confirmPasswordResetLink(token, password)` go to the region
+  the `prt_…` token names.
+- `stepUp(password?, code?)` → `StepUpResult(authTime, amr, mfa)`: replaces the stored access
+  token and its expiry, keeps the refresh token.
+- Invitations: `lookupInvitation(token)` → `InvitationInfo`, `acceptInvitation(token, password?,
+  name?, profile?)`, at the `fit_…` token's region (following one `wrong_region`).
+- Providers: `oauthSignInUrl(provider, redirectUri, state?, country?)` for `google`,
+  `microsoft`, `github`, `apple` (`invalid_provider`, status 0, otherwise); `googleSignInUrl`
+  now delegates to it. Magic links: `sendMagicLink(email, redirectUri)`,
+  `signInWithMagicLink(token, region?)`.
+- `handleRedirect(url, expectedState?)` → `RedirectResult` (`Completed`, `CountryRequired`,
+  `ProfileRequired`): signs in with a magic link (no state check) or exchanges `fox_code` at
+  `fox_region`; `fox_error` throws "The sign-in did not finish (…)." (not retryable for
+  `access_denied` and `email_not_verified`). `parseGoogleRedirect` reads `fox_magic`
+  (`GoogleRedirect.magicToken`, `isMagicLink`) without the state check.
+- Two-factor: `SignInResult.MfaRequired` / `MfaSetupRequired` gain `factors` (default empty);
+  `verifyMfa(mfaToken, code, factor?)`; `sendMfaSmsCode(mfaToken)`; SMS as a factor with
+  `setupSmsMfa(phone, mfaToken?)`, `enableSmsMfa(code, mfaToken?)` → `SmsMfaEnabled(phone, user)`,
+  `sendSmsMfaCode()`, `removeSmsMfa(code)`.
+- Passkeys (start/finish pairs; the app runs the platform prompt, e.g. Android Credential
+  Manager, with `PasskeyChallenge.optionsJson`): `startPasskeyRegistration`,
+  `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`,
+  `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa`. The finish
+  calls take the credential as `JsonElement` or JSON text.
+- Hosted pages: `FoxLoginClient.createPkce()` (`Pkce`, `toString` hides the verifier),
+  `hostedSignInUrl(redirectUri, state, codeChallenge, page, locale?)` (S256),
+  `exchangeHostedCode(code, codeVerifier, redirectUri, region?)` at `fox_region`,
+  `handleHostedRedirect(url, state, codeVerifier, redirectUri)` (constant-time state check
+  first), `hostedSignOutUrl(redirectUri, state?, locale?)` with the session id.
+- `AppConfig` gains `signUp`, `passwordReset`, `passkeys` (`null` from older servers);
+  `SignInMethods.magicLink`; `Providers.microsoft`, `github`, `apple`.
+- The stored session now keeps its `session_id` (sessions stored by 0.9.0 load without it;
+  `hostedSignOutUrl` returns `null` for them until the next sign-in).
+- **Note:** `SignInResult.MfaRequired` / `MfaSetupRequired` and several data classes gained
+  constructor parameters with defaults: Kotlin source stays compatible, Java callers of those
+  constructors and code that destructures them by position may need a change.
+
 ## 0.9.0 — 2026-12-04
 
 Covers the JS SDK 0.7.0–0.9.0 additions (this SDK goes from 0.6.0 straight to 0.9.0).

@@ -15,11 +15,12 @@ repositories {
     maven("https://jitpack.io")
 }
 dependencies {
-    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.9.0")
+    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.10.0-beta.1")
 }
 ```
 
-The Maven Central coordinates below apply once the package is published there.
+`0.10.0-beta.1` is a pre-release (SDK contract 0.10); the last stable release is `0.9.0`. The
+Maven Central coordinates below apply once the package is published there.
 
 ### Maven
 
@@ -27,7 +28,7 @@ The Maven Central coordinates below apply once the package is published there.
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.9.0</version>
+  <version>0.10.0-beta.1</version>
 </dependency>
 ```
 
@@ -35,7 +36,7 @@ The Maven Central coordinates below apply once the package is published there.
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.9.0")
+    implementation("app.foxlogin:foxlogin-kotlin:0.10.0-beta.1")
 }
 ```
 
@@ -144,6 +145,18 @@ val reset = fox.confirmPasswordReset(email = "jane@example.com", code = "654321"
 // confirmPasswordReset ends every other session
 ```
 
+When the application resets by link (`getAppConfig().passwordReset?.method == "link"`), pass
+the page or app link the email should open; it arrives with a `token` (`prt_…`):
+
+```kotlin
+fox.startPasswordReset(email = "jane@example.com", redirectUrl = "myapp://reset")
+// In the activity that receives myapp://reset?token=prt_tr_…:
+fox.checkPasswordResetLink(token)                          // StatusResult("valid"), or FoxLoginError
+fox.confirmPasswordResetLink(token, password = "new-s3cret!") // signs in, ends other sessions
+```
+
+The token names its region, so both calls go there.
+
 ### Sign in with Google
 
 ```kotlin
@@ -231,6 +244,140 @@ fox.signUp(email, password, country = "TR", profile = mapOf("username" to "ayse"
 A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
 (400) or `field_taken` (409); `error.details["field"]` names the field. A sign-in method that is
 off answers `method_disabled` (403). `User.profile` holds the field values.
+
+### Other providers and magic links
+
+```kotlin
+// google, microsoft, github or apple (the provider must be on in the dashboard):
+val url = fox.oauthSignInUrl(provider = "github", redirectUri = "myapp://auth", state = state)
+
+// Or email a sign-in link that opens myapp://auth?fox_magic=…&fox_region=…:
+fox.sendMagicLink(email = "jane@example.com", redirectUri = "myapp://auth") // StatusResult("link_sent")
+
+// In the activity that receives myapp://auth — every provider and magic links alike:
+when (val r = fox.handleRedirect(intent.data.toString(), expectedState = state)) {
+    null -> Unit                                       // not a Fox Login return
+    is RedirectResult.Completed -> show(r.result)      // SignedIn, MfaRequired or MfaSetupRequired
+    is RedirectResult.CountryRequired -> fox.completeGoogleSignUp(ticket = r.ticket, country = "TR")
+    is RedirectResult.ProfileRequired -> fox.completeGoogleSignUp(r.ticket, r.country ?: "TR", mapOf("username" to "ada"))
+}
+```
+
+`handleRedirect` throws `FoxLoginError` with the `fox_error` code ("The sign-in did not finish
+(access_denied).", not retryable for `access_denied` and `email_not_verified`) and
+`invalid_state` for a different `state`. A magic link is not state-checked: it may be opened on
+another device than the one that asked for it. `parseGoogleRedirect` still only reads the URL
+(`GoogleRedirect.magicToken` for a magic link, then `signInWithMagicLink(token, region)`).
+
+### Sign-up in steps
+
+```kotlin
+fox.startSignUp(email = "jane@example.com", country = "TR") // StatusResult("verification_sent")
+fox.checkSignUpCode(email = "jane@example.com", code = "123456") // optional: StatusResult("code_valid")
+val r = fox.completeSignUp(
+    email = "jane@example.com",
+    code = "123456",
+    password = "s3cret!",
+    name = "Jane",
+    profile = mapOf("username" to "jane"),
+)
+```
+
+`startSignUp` goes to the region of the country (following one `wrong_region` answer); the
+code and the account are checked and created there. `signUp` + `verifySignUp` keep working.
+
+### Invitations
+
+When `getAppConfig().signUp?.mode == "invitation_only"`, people join through an emailed
+invitation that opens your page or app link with a `token` (`fit_…`):
+
+```kotlin
+val invite = fox.lookupInvitation(token) // application, email, country, inviterName, userFields
+val r = fox.acceptInvitation(
+    token = token,
+    password = if (invite.password.required) "s3cret!" else null,
+    profile = mapOf("username" to "jane"),
+)
+```
+
+### Step-up (confirm it is you)
+
+When your backend answers `step_up_required` (403; `details["factor"]` is `password` or `mfa`),
+ask again and retry the request:
+
+```kotlin
+fox.stepUp(password = "s3cret!")   // or stepUp(code = "123456") with a TOTP, recovery or SMS code
+// StepUpResult(authTime, amr, mfa); getToken() now returns the fresh access token
+```
+
+The refresh token stays the same; only the access token and its expiry change.
+
+### More two-factor: factors and SMS
+
+`SignInResult.MfaRequired.factors` (and `MfaSetupRequired.factors`) list what the user has or
+may set up: `totp`, `sms`, `passkey`.
+
+```kotlin
+val r = fox.signIn(email, password) as SignInResult.MfaRequired
+if ("sms" in r.factors) {
+    fox.sendMfaSmsCode(r.mfaToken)
+    fox.verifyMfa(mfaToken = r.mfaToken, code = "123456", factor = "sms")
+}
+
+// SMS as the second factor (signed in, or with the mfaToken of MfaSetupRequired):
+fox.setupSmsMfa(phone = "+905321234567")
+val enabled = fox.enableSmsMfa(code = "123456") // SmsMfaEnabled(phone, user)
+fox.sendSmsMfaCode()                            // later: a code to remove it or for stepUp
+fox.removeSmsMfa(code = "654321")
+```
+
+### Passkeys
+
+This SDK has no WebAuthn prompt of its own. Hand `PasskeyChallenge.optionsJson` to the platform
+(on Android, Credential Manager) and pass the JSON it returns:
+
+```kotlin
+// Add a passkey (signed in):
+val c = fox.startPasskeyRegistration()
+val created = credentialManager.createCredential(context, CreatePublicKeyCredentialRequest(c.optionsJson))
+        as CreatePublicKeyCredentialResponse
+fox.finishPasskeyRegistration(c.passkeyToken, created.registrationResponseJson, name = "Pixel")
+
+fox.listPasskeys(); fox.renamePasskey(id, "Phone"); fox.deletePasskey(id)
+
+// Sign in with a passkey (no email typed):
+val s = fox.startPasskeySignIn()
+val got = credentialManager.getCredential(context, GetCredentialRequest(listOf(GetPublicKeyCredentialOption(s.optionsJson))))
+fox.finishPasskeySignIn(s.passkeyToken, (got.credential as PublicKeyCredential).authenticationResponseJson)
+
+// As the second factor, when MfaRequired.factors has "passkey":
+val m = fox.startPasskeyMfa(r.mfaToken)
+fox.finishPasskeyMfa(r.mfaToken, m.passkeyToken, credentialJson)
+```
+
+A credential that is not JSON throws `invalid_field` (`details["field"] == "credential"`)
+before sending.
+
+### Hosted pages
+
+Fox Login can host the sign-in, sign-up and reset pages for you (PKCE with S256 and a state):
+
+```kotlin
+val pkce = FoxLoginClient.createPkce()       // keep pkce.verifier and state until the return
+val state = UUID.randomUUID().toString()
+val url = fox.hostedSignInUrl(redirectUri = "myapp://done", state = state, codeChallenge = pkce.challenge,
+    page = "sign-in", locale = "tr")         // or "sign-up", "reset-password"
+
+// In the activity that receives myapp://done?code=…&state=…&fox_region=…:
+val r = fox.handleHostedRedirect(intent.data.toString(), state, pkce.verifier, redirectUri = "myapp://done")
+
+// Sign out on the hosted page too (null when signed out):
+fox.hostedSignOutUrl(redirectUri = "myapp://bye")?.let { open(it) }
+```
+
+`handleHostedRedirect` compares the state first (`invalid_state`, 400, nothing sent) and
+exchanges the code at the region in `fox_region` (`POST /v1/client/hosted/token`). A refused
+code is `invalid_grant` (400).
 
 ### Users edit their profile
 
@@ -329,7 +476,8 @@ val fox = FoxLoginClient(
 ## SDK contract
 
 This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at
-version 0.3 (two-factor sign-in).
+version 0.10. Token verification and the management API are server-side and live in the server
+SDKs.
 
 ## License
 

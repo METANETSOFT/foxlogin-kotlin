@@ -71,15 +71,22 @@ public sealed class SignInResult {
     /** Done: the session is stored. */
     public data class SignedIn(val user: User) : SignInResult()
 
-    /** Ask for the 6-digit (or recovery) code, then call [FoxLoginClient.verifyMfa]. */
-    public data class MfaRequired(val mfaToken: String) : SignInResult()
+    /**
+     * Ask for the 6-digit (or recovery) code, then call [FoxLoginClient.verifyMfa]. [factors]
+     * lists what the user has set up (`totp`, `sms`, `passkey`); empty from older servers. With
+     * `sms`, [FoxLoginClient.sendMfaSmsCode] texts the code; with `passkey`,
+     * [FoxLoginClient.startPasskeyMfa] starts the passkey prompt instead.
+     */
+    public data class MfaRequired(val mfaToken: String, val factors: List<String> = emptyList()) : SignInResult()
 
     /**
      * The application requires two-factor authentication and this user has none yet: show the
      * QR code from [FoxLoginClient.setupTotp] (with [mfaToken]), then
-     * [FoxLoginClient.enableTotp] (with [mfaToken]) signs in.
+     * [FoxLoginClient.enableTotp] (with [mfaToken]) signs in; or SMS with
+     * [FoxLoginClient.setupSmsMfa] and [FoxLoginClient.enableSmsMfa]. [factors] lists the
+     * factors the user may set up; empty from older servers.
      */
-    public data class MfaSetupRequired(val mfaToken: String) : SignInResult()
+    public data class MfaSetupRequired(val mfaToken: String, val factors: List<String> = emptyList()) : SignInResult()
 }
 
 /** Answer of [FoxLoginClient.setupTotp]: the secret and an `otpauth://` URL to show as a QR code. */
@@ -130,6 +137,7 @@ internal data class SignInResponse(
     val status: String? = null,
     val user: User? = null,
     @SerialName("mfa_token") val mfaToken: String? = null,
+    val factors: List<String>? = null,
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("access_token") val accessToken: String? = null,
     @SerialName("refresh_token") val refreshToken: String? = null,
@@ -167,15 +175,43 @@ public data class UserFields(
 public data class SignInMethods(
     val password: Boolean = true,
     @SerialName("email_code") val emailCode: Boolean = false,
+    /** Sign-in by emailed link ([FoxLoginClient.sendMagicLink]). */
+    @SerialName("magic_link") val magicLink: Boolean = false,
 )
 
 /** Whether a sign-in provider is on. */
 @Serializable
 public data class ProviderState(val enabled: Boolean = false)
 
-/** `{"google": {"enabled": true}}` */
+/** `{"google": {"enabled": true}, "microsoft": …, "github": …, "apple": …}` */
 @Serializable
-public data class Providers(val google: ProviderState = ProviderState())
+public data class Providers(
+    val google: ProviderState = ProviderState(),
+    val microsoft: ProviderState = ProviderState(),
+    val github: ProviderState = ProviderState(),
+    val apple: ProviderState = ProviderState(),
+)
+
+/**
+ * How people join: [mode] is `public`, or `invitation_only` (hide the sign-up form; people join
+ * with [FoxLoginClient.acceptInvitation]).
+ */
+@Serializable
+public data class SignUpSettings(val mode: String = "public")
+
+/**
+ * How a password reset works: [method] is `code`, or `link` (the email links to your page with a
+ * `prt_…` token for [FoxLoginClient.confirmPasswordResetLink]).
+ */
+@Serializable
+public data class PasswordResetSettings(val method: String = "code")
+
+/** Whether passkeys are on, and the WebAuthn relying party id. */
+@Serializable
+public data class PasskeySettings(
+    val enabled: Boolean = false,
+    @SerialName("rp_id") val rpId: String? = null,
+)
 
 /** `mode` is `all` or `only_listed`. */
 @Serializable
@@ -220,6 +256,12 @@ public data class AppConfig(
     @SerialName("country_restriction") val countryRestriction: CountryRestriction = CountryRestriction(),
     /** Where users are stored: hosts per region and the country → region map. */
     val regions: Regions? = null,
+    /** How people join; `null` from older servers. */
+    @SerialName("sign_up") val signUp: SignUpSettings? = null,
+    /** How a password reset works; `null` from older servers. */
+    @SerialName("password_reset") val passwordReset: PasswordResetSettings? = null,
+    /** Whether passkeys are on; `null` from older servers. */
+    val passkeys: PasskeySettings? = null,
 ) {
     /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown. */
     public fun fieldMode(key: String): String =
@@ -227,9 +269,9 @@ public data class AppConfig(
 }
 
 /**
- * The query of the page Google sign-in returned to, read by [parseGoogleRedirect]. Exactly one of
- * [code], [ticket] or [error] is set. With a [ticket], [status] is `country_required` or
- * `profile_required`.
+ * The query of the page a social sign-in (Google, Microsoft, GitHub, Apple) or a magic link
+ * returned to, read by [parseGoogleRedirect]. Exactly one of [code], [ticket], [error] or
+ * [magicToken] is set. With a [ticket], [status] is `country_required` or `profile_required`.
  */
 public data class GoogleRedirect(
     /** `fox_code`: pass to [FoxLoginClient.exchangeGoogleCode]. */
@@ -251,7 +293,16 @@ public data class GoogleRedirect(
     val fields: List<String> = emptyList(),
     /** `fox_country` with `profile_required`: the country already known, or `null` (ask for it too). */
     val country: String? = null,
+    /**
+     * `fox_magic`: the token of a magic link; pass it with [region] to
+     * [FoxLoginClient.signInWithMagicLink]. Its `state` is not checked (the link may be opened
+     * on another device than the one that asked for it).
+     */
+    val magicToken: String? = null,
 ) {
+    /** A magic link: call [FoxLoginClient.signInWithMagicLink] with [magicToken] and [region]. */
+    val isMagicLink: Boolean get() = magicToken != null
+
     /** A new user whose country is needed: ask for it, then call [FoxLoginClient.completeGoogleSignUp]. */
     val countryRequired: Boolean get() = ticket != null && status != "profile_required"
 
@@ -261,3 +312,128 @@ public data class GoogleRedirect(
      */
     val profileRequired: Boolean get() = ticket != null && status == "profile_required"
 }
+
+/**
+ * Result of [FoxLoginClient.handleRedirect]: the sign-in finished, or a new user must give the
+ * country or the application's required fields first ([FoxLoginClient.completeGoogleSignUp]).
+ */
+public sealed class RedirectResult {
+    /** The code (or magic link) was exchanged: [result] is the sign-in result (maybe a second factor). */
+    public data class Completed(val result: SignInResult) : RedirectResult()
+
+    /** A new user whose country is needed. */
+    public data class CountryRequired(val ticket: String) : RedirectResult()
+
+    /** A new user who must fill in [fields] (and the country when [country] is `null`). */
+    public data class ProfileRequired(val ticket: String, val fields: List<String>, val country: String?) : RedirectResult()
+}
+
+/** `{"status": …}` answers: `verification_sent`, `code_valid`, `valid`, `code_sent`, `link_sent`. */
+@Serializable
+public data class StatusResult(val status: String)
+
+/**
+ * Answer of [FoxLoginClient.stepUp]: the new `auth_time` (Unix seconds), the methods used
+ * ([amr]) and whether the session has passed a second factor ([mfa]).
+ */
+public data class StepUpResult(val authTime: Long, val amr: List<String>, val mfa: Boolean)
+
+/** Raw shape of `/v1/client/step_up`. */
+@Serializable
+internal data class StepUpResponse(
+    @SerialName("access_token") val accessToken: String? = null,
+    @SerialName("expires_in") val expiresIn: Long = 0,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("auth_time") val authTime: Long = 0,
+    val amr: List<String> = emptyList(),
+    val mfa: Boolean = false,
+)
+
+/**
+ * Answer of [FoxLoginClient.enableSmsMfa]: the (masked) [phone] and, when a waiting sign-in was
+ * finished with an `mfaToken`, the signed-in [user] (otherwise `null`).
+ */
+public data class SmsMfaEnabled(val phone: String, val user: User?)
+
+/** Raw shape of `/v1/client/mfa/sms/enable`: the phone, plus a session during a sign-in. */
+@Serializable
+internal data class SmsEnableResponse(
+    val phone: String? = null,
+    val user: User? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("access_token") val accessToken: String? = null,
+    @SerialName("refresh_token") val refreshToken: String? = null,
+    @SerialName("token_type") val tokenType: String? = null,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+)
+
+/** One of the signed-in user's passkeys. */
+@Serializable
+public data class Passkey(
+    val id: String,
+    val name: String = "",
+    @SerialName("backed_up") val backedUp: Boolean = false,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("last_used_at") val lastUsedAt: String? = null,
+)
+
+@Serializable
+internal data class PasskeyList(val data: List<Passkey> = emptyList())
+
+/**
+ * The first half of a passkey ceremony: [passkeyToken] goes back with the answer, [options] are
+ * the WebAuthn creation or request options. On Android hand [optionsJson] to Credential Manager
+ * (`CreatePublicKeyCredentialRequest` / `GetPublicKeyCredentialOption`) and send the
+ * `registrationResponseJson` / `authenticationResponseJson` back as the credential.
+ */
+@Serializable
+public data class PasskeyChallenge(
+    @SerialName("passkey_token") val passkeyToken: String,
+    val options: JsonElement,
+    @SerialName("expires_in") val expiresIn: Long = 0,
+) {
+    /** [options] as a JSON string. */
+    val optionsJson: String get() = options.toString()
+}
+
+/**
+ * A PKCE pair for the hosted pages, from [FoxLoginClient.createPkce]: keep [verifier] (secret,
+ * never in a URL) until the return; [challenge] goes into [FoxLoginClient.hostedSignInUrl].
+ */
+public class Pkce(public val verifier: String, public val challenge: String) {
+    override fun equals(other: Any?): Boolean = other is Pkce && other.verifier == verifier && other.challenge == challenge
+
+    override fun hashCode(): Int = 31 * verifier.hashCode() + challenge.hashCode()
+
+    /** Leaves the verifier out, so it does not end up in logs. */
+    override fun toString(): String = "Pkce(challenge=$challenge)"
+}
+
+/**
+ * What an invitation link invites to, from [FoxLoginClient.lookupInvitation]: the application,
+ * the [email] (already verified), the [country], prefilled [name] and [profile], the fields to
+ * fill in ([userFields]) and whether a password may or must be set ([password]).
+ */
+@Serializable
+public data class InvitationInfo(
+    val status: String = "",
+    val application: InvitationApp? = null,
+    val email: String = "",
+    val country: String? = null,
+    val name: String? = null,
+    val profile: Map<String, JsonElement>? = null,
+    @SerialName("inviter_name") val inviterName: String? = null,
+    val labels: Map<String, String> = emptyMap(),
+    @SerialName("redirect_url") val redirectUrl: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    val password: InvitationPassword = InvitationPassword(),
+    @SerialName("user_fields") val userFields: UserFields? = null,
+)
+
+/** The application an invitation is for. */
+@Serializable
+public data class InvitationApp(val id: String = "", val name: String = "")
+
+/** Whether the invited user may ([allowed]) or must ([required]) set a password. */
+@Serializable
+public data class InvitationPassword(val allowed: Boolean = false, val required: Boolean = false)
