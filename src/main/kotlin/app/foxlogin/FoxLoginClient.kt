@@ -115,8 +115,13 @@ private fun toJsonElement(value: Any?): JsonElement =
 
 @Serializable
 private data class StoredSession(
-    /** Host of the user's region: refresh, sign-out and profile calls go there. */
+    /**
+     * A host a region named for this account with `409 wrong_region` ([hostRegion] is set then).
+     * Without [hostRegion] it is the host the sign-in went to, kept by older versions and not
+     * used: calls after sign-in go to the host of the account's region.
+     */
     val host: String? = null,
+    @SerialName("host_region") val hostRegion: String? = null,
     val user: User,
     @SerialName("refresh_token") val refreshToken: String,
     @SerialName("access_token") val accessToken: String,
@@ -159,6 +164,10 @@ public class FoxLoginClient(
 
     private val hostOverrides: Map<String, String> =
         regionHosts.entries.associate { (k, v) -> k.uppercase() to v.trimEnd('/') }
+
+    /** The region of the publishable key (`EU` for `pk_live_eu_…`). */
+    private val entryRegion: String =
+        Regex("^pk_(?:live|test)_([a-z]{2})_").find(publishableKey)?.groupValues?.get(1)?.uppercase() ?: ""
 
     private val configLock = Mutex()
 
@@ -209,6 +218,8 @@ public class FoxLoginClient(
         val stored =
             StoredSession(
                 host = host ?: session?.host,
+                // A new sign-in (host given) drops a host learned from wrong_region.
+                hostRegion = if (host == null) session?.hostRegion else null,
                 user = user,
                 refreshToken = tokens.refreshToken,
                 accessToken = tokens.accessToken,
@@ -321,10 +332,52 @@ public class FoxLoginClient(
         return host
     }
 
+    /**
+     * Host of the region the signed-in account lives in: every call after sign-in (refresh,
+     * sign-out, profile, password, sessions, MFA, step-up, passkeys, SMS) goes there, whichever
+     * host the sign-in went to. The entry host when signed out.
+     */
     private suspend fun sessionHost(): String {
+        ensureLoaded()
         val s = session ?: return baseUrl
-        return s.host ?: hostOf(s.user.region)
+        if (s.host != null && s.hostRegion != null) return s.host
+        val region = accountRegion(s) ?: return s.host ?: baseUrl
+        hostOverrides[region]?.let { return it }
+        // The entry region's host is [baseUrl] (tests and self-hosting may override it).
+        if (region == entryRegion) return baseUrl
+        return hostOf(region)
     }
+
+    /**
+     * The host of the region the signed-in user's account lives in (the entry host when signed
+     * out). For your own calls to the end-user API with [getToken].
+     */
+    public suspend fun accountHost(): String = sessionHost()
+
+    /**
+     * A call after sign-in at the account's host; follows one `409 wrong_region` and remembers
+     * the host it names.
+     */
+    private suspend fun <T> atAccountHost(
+        method: String,
+        path: String,
+        headers: Map<String, String>,
+        body: String?,
+        emptyValue: T? = null,
+        decode: (String) -> T,
+    ): T =
+        try {
+            http.send("${sessionHost()}$path", headers, body, method, emptyValue, decode)
+        } catch (e: FoxLoginError) {
+            val next = (if (e.code == "wrong_region") wrongRegionHost(e) else null) ?: throw e
+            val region = e.details["region"]?.toString()?.uppercase().orEmpty()
+            session?.let {
+                val stored = it.copy(host = next, hostRegion = region.ifEmpty { "?" })
+                session = stored
+                storage.set(storageKey, json.encodeToString(stored))
+            }
+            http.send("$next$path", headers, body, method, emptyValue, decode)
+        }
 
     /**
      * Is this username or phone number valid and still free in the application (all regions)?
@@ -649,11 +702,11 @@ public class FoxLoginClient(
         decode: (String) -> T,
     ): T {
         val token = getToken() ?: throw signedOut()
-        return http.send(
-            url = "${sessionHost()}$path",
+        return atAccountHost(
+            method = method,
+            path = path,
             headers = mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $token"),
             body = body,
-            method = method,
             emptyValue = emptyValue,
             decode = decode,
         )
@@ -726,7 +779,10 @@ public class FoxLoginClient(
         val current = session ?: return null
         val body = buildJsonObject { put("refresh_token", current.refreshToken) }.toString()
         return try {
-            val tokens = post("/v1/client/token", body, sessionHost()) { json.decodeFromString<TokenPair>(it) }
+            val tokens =
+                atAccountHost("POST", "/v1/client/token", mapOf("X-Fox-Publishable-Key" to key), body) {
+                    json.decodeFromString<TokenPair>(it)
+                }
             save(current.user, tokens)
             tokens.accessToken
         } catch (e: FoxLoginError) {
@@ -743,7 +799,7 @@ public class FoxLoginClient(
     public suspend fun getProfile(): User {
         val token = getToken() ?: throw signedOut()
         val user =
-            http.get("${sessionHost()}/v1/client/profile", mapOf("Authorization" to "Bearer $token")) {
+            atAccountHost("GET", "/v1/client/profile", authHeaders(token), null) {
                 json.decodeFromString<User>(it)
             }
         updateStoredUser(user)
@@ -769,7 +825,7 @@ public class FoxLoginClient(
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
         val user =
-            http.patch("${sessionHost()}/v1/client/profile", mapOf("Authorization" to "Bearer $token"), body) {
+            atAccountHost("PATCH", "/v1/client/profile", authHeaders(token), body) {
                 json.decodeFromString<User>(it)
             }
         updateStoredUser(user)
@@ -783,6 +839,9 @@ public class FoxLoginClient(
             message = "phone: an international number such as +905321234567.",
             details = mapOf("field" to "phone"),
         )
+
+    private fun authHeaders(token: String): Map<String, String> =
+        mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $token")
 
     private fun signedOut(): FoxLoginError =
         FoxLoginError(status = 401, code = "signed_out", message = "Sign in first.", retryable = false)
@@ -839,6 +898,25 @@ public class FoxLoginClient(
     private suspend fun hostOfToken(token: String, prefix: String): String {
         val m = TOKEN_REGION_PATTERN.find(token) ?: return baseUrl
         return if (m.groupValues[1] == prefix) hostOf(m.groupValues[2]) else baseUrl
+    }
+
+    /**
+     * The region the signed-in account lives in: the user's `region`, else the `rgn` claim of
+     * the access token, else the region in the user id (`usr_tr_…`). `null` when none names one.
+     */
+    private fun accountRegion(s: StoredSession): String? {
+        if (s.user.region.isNotBlank()) return s.user.region.uppercase()
+        rgnOfToken(s.accessToken)?.let { return it }
+        return Regex("^usr_([a-z]{2})_").find(s.user.id)?.groupValues?.get(1)?.uppercase()
+    }
+
+    /** The `rgn` claim of a JWT (read, not verified); `null` when it has none. */
+    private fun rgnOfToken(token: String): String? {
+        val part = token.split('.').getOrNull(1) ?: return null
+        return runCatching {
+            val claims = json.parseToJsonElement(String(Base64.getUrlDecoder().decode(part.trimEnd('='))))
+            ((claims as? JsonObject)?.get("rgn") as? JsonPrimitive)?.takeIf { it.isString }?.content
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.uppercase()
     }
 
     /** The host to retry at for a 409 `wrong_region` answer, or `null`. */
