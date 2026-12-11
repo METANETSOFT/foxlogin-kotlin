@@ -40,6 +40,17 @@ Session = `{"user": User, "session_id", "access_token", "refresh_token", "token_
 TokenPair = the same without `user`.
 User = `{"id", "region", "email", "email_verified", "name", "country", "status", "labels", "created_at", "last_sign_in_at"}`.
 
+**Labels.** `labels` is always a JSON object. Each key is 1 to 64 letters, digits, `_`, `-` or
+`.`; an object has at most 50 keys. Each value is **a string or a list of strings**: a string of
+at most 256 characters, or a list of at most 50 such strings (the list may be empty). No other
+value shape exists. Which of the two a key has follows the application's label group for that
+key (`selection: single` → a string, `multiple` → a list); a key without a group may be either.
+This is the same wherever labels appear: `User.labels` (client and Management API), the
+`labels` of an invitation (`lookupInvitation` and the Management API), the `labels` claim of a
+session token, and the `labels` sent when creating or updating a user or creating
+invitations. An SDK with typed models MUST decode both shapes and MUST be able to send both; it
+MUST NOT model labels as a string→string map.
+
 
 **Two-factor authentication (since SDK contract 0.3).** `signIn`, `verifySignUp`,
 `signInWithCode` and `confirmPasswordReset` can answer `200 {"status":"mfa_required","mfa_token"}`
@@ -80,7 +91,7 @@ Rules:
   not available. It never skips the signature check. ML-DSA is never hand-written in an SDK.
 - Check `iss == "https://api.foxlogin.app"`, `exp` (with 60 s leeway), optional
   `applicationId` must equal claim `app`.
-- Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object), `iat`, `exp`.
+- Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object; each value a string or a list of strings, see **Labels**), `iat`, `exp`.
   Since contract 0.10 also, all optional: `amr` (array of `pwd`, `otp`, `sms`, `google`,
   `passkey`, `totp`, `recovery`, `mfa`), `auth_time` (Unix seconds; moved by a step-up, kept by a
   refresh), `mfa` (bool, missing = false), `mfa_time`, and `email` + `email_verified` when the

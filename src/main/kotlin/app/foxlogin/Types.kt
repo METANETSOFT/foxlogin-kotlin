@@ -14,7 +14,8 @@ public data class User(
     val name: String? = null,
     val country: String,
     val status: String,
-    val labels: Map<String, String> = emptyMap(),
+    /** Each value is a string ([LabelValue.Single]) or a list of strings ([LabelValue.Multiple]). */
+    val labels: Map<String, LabelValue> = emptyMap(),
     @SerialName("created_at") val createdAt: String,
     @SerialName("last_sign_in_at") val lastSignInAt: String? = null,
     /** Values of the application's user fields (username, phone, custom fields…), or `null`. */
@@ -423,7 +424,8 @@ public data class InvitationInfo(
     val name: String? = null,
     val profile: Map<String, JsonElement>? = null,
     @SerialName("inviter_name") val inviterName: String? = null,
-    val labels: Map<String, String> = emptyMap(),
+    /** Each value is a string ([LabelValue.Single]) or a list of strings ([LabelValue.Multiple]). */
+    val labels: Map<String, LabelValue> = emptyMap(),
     @SerialName("redirect_url") val redirectUrl: String? = null,
     @SerialName("expires_at") val expiresAt: String? = null,
     val password: InvitationPassword = InvitationPassword(),

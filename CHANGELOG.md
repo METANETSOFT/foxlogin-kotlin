@@ -46,6 +46,13 @@ Pre-release for SDK contract 0.10 (client parts; see `SDK-SPEC.md`).
 - **Note:** `SignInResult.MfaRequired` / `MfaSetupRequired` and several data classes gained
   constructor parameters with defaults: Kotlin source stays compatible, Java callers of those
   constructors and code that destructures them by position may need a change.
+- **Breaking: labels are a string or a list of strings.** New sealed class `LabelValue`
+  (`LabelValue.Single(value)` / `LabelValue.Multiple(values)`, with `values`, `stringOrNull`,
+  `contains` and `LabelValue.of(...)`). `User.labels` and `InvitationInfo.labels` were
+  `Map<String, String>` and are now `Map<String, LabelValue>`. Before, a sign-in, a stored
+  session or an invitation lookup with a list-valued label (a label group with
+  `selection: multiple`) failed to decode. Migration: `user.labels["store"]?.stringOrNull`
+  where the code read `user.labels["store"]`; `emptyMap()` still compiles.
 
 ## 0.9.0 — 2026-12-04
 
