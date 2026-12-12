@@ -73,6 +73,9 @@ class FoxLoginClientV010Test {
                     val answer =
                         if (call.path == "/v1/client/app") {
                             200 to appConfig
+                        } else if (call.path == DISCOVERY_PATH) {
+                            // Not recorded: no document, so the built-in hosts and paths are used.
+                            404 to """{"error":{"code":"not_found","message":"no document"}}"""
                         } else {
                             calls.add(call)
                             route(call) ?: (404 to """{"error":{"code":"not_found","message":"no route ${call.at}"}}""")

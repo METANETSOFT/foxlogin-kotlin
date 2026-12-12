@@ -180,7 +180,8 @@ class FoxLoginRegionsTest {
                 OkHttpClient.Builder()
                     .addInterceptor { chain ->
                         val req = chain.request()
-                        seen.add("${req.url.scheme}://${req.url.host}:${req.url.port}")
+                        // The discovery request (answered with a body that is not a document) is not counted.
+                        if (req.url.encodedPath != DISCOVERY_PATH) seen.add("${req.url.scheme}://${req.url.host}:${req.url.port}")
                         Response.Builder()
                             .request(req)
                             .protocol(Protocol.HTTP_1_1)

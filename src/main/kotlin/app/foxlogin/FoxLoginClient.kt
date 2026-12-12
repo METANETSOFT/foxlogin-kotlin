@@ -26,7 +26,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import java.net.URI
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -148,6 +147,14 @@ private data class StoredSession(
  * host by itself: sign-up to the country's region, sign-in and codes to the region that has the
  * address, session calls to the user's region. [regionHosts] overrides region hosts (tests,
  * self-hosting), e.g. `mapOf("EU" to "http://localhost:8081", "TR" to "http://localhost:8082")`.
+ *
+ * Hosts and paths are not built in: the client reads the deployment's discovery document
+ * (`/.well-known/foxlogin-configuration`, fetched from the entry host on first use, or from
+ * [discoveryUrl]) and sends every call where it says, so regions and paths added after this
+ * version are used without an update. A document naming a host outside `foxlogin.app` is
+ * refused unless the host is in [allowedHosts] (`"auth.example.com"`, `"http://localhost"`) or
+ * is the host of [baseUrl], [discoveryUrl] or a [regionHosts] value. When the document cannot
+ * be fetched the last good copy is used, then the built-in hosts and paths.
  */
 public class FoxLoginClient(
     publishableKey: String,
@@ -155,8 +162,13 @@ public class FoxLoginClient(
     private val storage: SessionStorage = MemorySessionStorage(),
     httpClient: OkHttpClient = OkHttpClient(),
     regionHosts: Map<String, String> = emptyMap(),
+    discoveryUrl: String? = null,
+    allowedHosts: List<String> = emptyList(),
 ) {
     private val key: String = publishableKey
+
+    /** The entry host the developer set, if any; it wins over the discovery document. */
+    private val explicitBaseUrl: String? = baseUrl?.trimEnd('/')
 
     /** The entry region host, from the publishable key, e.g. `https://eu.auth.foxlogin.app`. */
     public val baseUrl: String =
@@ -178,6 +190,14 @@ public class FoxLoginClient(
     private val mfaHosts = ConcurrentHashMap<String, String>()
 
     private val http = HttpSupport(httpClient)
+
+    internal val discovery: Discovery =
+        Discovery(
+            url = discoveryDocumentUrl(discoveryUrl ?: this.baseUrl),
+            httpClient = httpClient,
+            policy = HostPolicy(allowedHosts + listOfNotNull(explicitBaseUrl, discoveryUrl) + regionHosts.values),
+            storage = storage,
+        )
     private val storageKey: String = "foxlogin:${publishableKey.take(24)}"
 
     private val loadLock = Mutex()
@@ -254,8 +274,10 @@ public class FoxLoginClient(
         config?.let { return it }
         return configLock.withLock {
             config
-                ?: http.get("$baseUrl/v1/client/app", mapOf("X-Fox-Publishable-Key" to key)) {
-                    json.decodeFromString<AppConfig>(it)
+                ?: resolve("client.app").let { op ->
+                    http.send("${entryHost()}${op.path}", mapOf("X-Fox-Publishable-Key" to key), null, op.method) {
+                        json.decodeFromString<AppConfig>(it)
+                    }
                 }.also { config = it }
         }
     }
@@ -269,11 +291,26 @@ public class FoxLoginClient(
             null
         }
 
-    /** Host of a region: an override, the application's map, or `https://<region>.auth.foxlogin.app`. */
+    /**
+     * Host of a region: an override, the discovery document's `regions`, the application's map,
+     * or `https://<region>.auth.foxlogin.app`.
+     */
     private suspend fun hostOf(region: String): String {
         val r = region.uppercase()
         hostOverrides[r]?.let { return it }
+        discovery.current()?.regions?.get(r)?.let { return it.host }
         return configOrNull()?.regions?.hosts?.get(r)?.trimEnd('/') ?: "https://${r.lowercase()}.auth.foxlogin.app"
+    }
+
+    /**
+     * Where a new account of [country] is created: the host of its region, or the entry host when
+     * the discovery document gives that region a status other than `active` (no new sign-ups).
+     */
+    private suspend fun signUpHost(country: String): String {
+        val region = regionForCountry(country).uppercase()
+        val status = discovery.current()?.regions?.get(region)?.status
+        if (status != null && status != "active" && hostOverrides[region] == null) return entryHost()
+        return hostOf(region)
     }
 
     /**
@@ -297,14 +334,14 @@ public class FoxLoginClient(
         val body = buildJsonObject { put("email", email) }.toString()
         val r =
             try {
-                post("/v1/client/locate", body) { json.decodeFromString<LocateResponse>(it) }
+                post("client.locate", body) { json.decodeFromString<LocateResponse>(it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FoxLoginError) {
                 if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
-                return baseUrl
+                return entryHost()
             } catch (_: Exception) {
-                return baseUrl
+                return entryHost()
             }
         val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
         emailHosts[k] = host
@@ -318,14 +355,14 @@ public class FoxLoginClient(
         val body = buildJsonObject { put("phone", phone) }.toString()
         val r =
             try {
-                post("/v1/client/locate", body) { json.decodeFromString<LocateResponse>(it) }
+                post("client.locate", body) { json.decodeFromString<LocateResponse>(it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FoxLoginError) {
                 if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
-                return baseUrl
+                return entryHost()
             } catch (_: Exception) {
-                return baseUrl
+                return entryHost()
             }
         val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
         emailHosts[k] = host
@@ -339,12 +376,12 @@ public class FoxLoginClient(
      */
     private suspend fun sessionHost(): String {
         ensureLoaded()
-        val s = session ?: return baseUrl
+        val s = session ?: return entryHost()
         if (s.host != null && s.hostRegion != null) return s.host
-        val region = accountRegion(s) ?: return s.host ?: baseUrl
+        val region = accountRegion(s) ?: return s.host ?: entryHost()
         hostOverrides[region]?.let { return it }
-        // The entry region's host is [baseUrl] (tests and self-hosting may override it).
-        if (region == entryRegion) return baseUrl
+        // The entry region's host is the entry host ([baseUrl] when overridden).
+        if (region == entryRegion) return entryHost()
         return hostOf(region)
     }
 
@@ -387,7 +424,7 @@ public class FoxLoginClient(
      */
     public suspend fun checkAvailability(field: String, value: String): Availability {
         val body = buildJsonObject { put("field", field); put("value", value) }.toString()
-        return post("/v1/client/check", body) { json.decodeFromString<Availability>(it) }
+        return post("client.check", body) { json.decodeFromString<Availability>(it) }
     }
 
     /**
@@ -396,10 +433,12 @@ public class FoxLoginClient(
      * explain before the form; the server enforces it anyway (`ip_country_not_allowed`, 403).
      * [IpCheck.country] is `null` when unknown.
      */
-    public suspend fun checkIp(): IpCheck =
-        http.get("$baseUrl/v1/client/ip", mapOf("X-Fox-Publishable-Key" to key)) {
+    public suspend fun checkIp(): IpCheck {
+        val op = resolve("client.ip")
+        return http.send("${entryHost()}${op.path}", mapOf("X-Fox-Publishable-Key" to key), null, op.method) {
             json.decodeFromString<IpCheck>(it)
         }
+    }
 
     /**
      * Always resolves to `verification_sent`, also when [email] already has an account. [country]
@@ -443,15 +482,15 @@ public class FoxLoginClient(
                 if (name != null) put("name", name)
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
-        var host = hostOf(regionForCountry(country))
+        var host = signUpHost(country)
         val result =
             try {
-                post("/v1/client/sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
+                post("client.sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
             } catch (e: FoxLoginError) {
                 val other = e.details["host"] as? String
                 if (e.code != "wrong_region" || other == null) throw e
                 host = hostOverrides[e.details["region"]?.toString()?.uppercase()] ?: other.trimEnd('/')
-                post("/v1/client/sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
+                post("client.sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
             }
         emailHosts[email.trim().lowercase()] = host
         return result
@@ -460,25 +499,25 @@ public class FoxLoginClient(
     /** Completes sign-up with the code sent to [email] and stores the resulting session. */
     public suspend fun verifySignUp(email: String, code: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_up/verify", body, hostForEmail(email))
+        return completeSignIn("client.sign_up.verify", body, hostForEmail(email))
     }
 
     /** Signs in with email and password and stores the resulting session. */
     public suspend fun signIn(email: String, password: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("password", password) }.toString()
-        return completeSignIn("/v1/client/sign_in", body, hostForEmail(email))
+        return completeSignIn("client.sign_in", body, hostForEmail(email))
     }
 
     /** Emails a sign-in code. Always resolves to `code_sent`. */
     public suspend fun sendSignInCode(email: String): CodeSentResult {
         val body = buildJsonObject { put("email", email) }.toString()
-        return post("/v1/client/sign_in/email_code", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
+        return post("client.sign_in.email_code", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
     }
 
     /** Signs in with the emailed code (passwordless) and stores the resulting session. */
     public suspend fun signInWithCode(email: String, code: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_in/email_code/verify", body, hostForEmail(email))
+        return completeSignIn("client.sign_in.email_code.verify", body, hostForEmail(email))
     }
 
     /**
@@ -493,13 +532,13 @@ public class FoxLoginClient(
                 put("email", email)
                 if (!redirectUrl.isNullOrEmpty()) put("redirect_url", redirectUrl)
             }.toString()
-        return post("/v1/client/password_reset", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
+        return post("client.password_reset", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
     }
 
     /** Sets the new password with the emailed code, ends all other sessions and signs in. */
     public suspend fun confirmPasswordReset(email: String, code: String, password: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code); put("password", password) }.toString()
-        return completeSignIn("/v1/client/password_reset/confirm", body, hostForEmail(email))
+        return completeSignIn("client.password_reset.confirm", body, hostForEmail(email))
     }
 
     /**
@@ -511,14 +550,14 @@ public class FoxLoginClient(
     public suspend fun sendSmsCode(phone: String): CodeSentResult {
         val normalized = normalizePhone(phone) ?: throw invalidPhone()
         val body = buildJsonObject { put("phone", normalized) }.toString()
-        return post("/v1/client/sign_in/sms", body, hostForPhone(normalized)) { json.decodeFromString<CodeSentResult>(it) }
+        return post("client.sign_in.sms", body, hostForPhone(normalized)) { json.decodeFromString<CodeSentResult>(it) }
     }
 
     /** SMS sign-in, step 2: the [code] from the SMS signs the user in (or asks for 2FA). */
     public suspend fun signInWithSms(phone: String, code: String): SignInResult {
         val normalized = normalizePhone(phone) ?: phone
         val body = buildJsonObject { put("phone", normalized); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_in/sms/verify", body, hostForPhone(normalized))
+        return completeSignIn("client.sign_in.sms.verify", body, hostForPhone(normalized))
     }
 
     /**
@@ -545,8 +584,9 @@ public class FoxLoginClient(
                 details = mapOf("field" to "provider"),
             )
         }
+        val doc = discovery.peek()
         val url =
-            "$baseUrl/v1/oauth/$provider/start".toHttpUrl().newBuilder()
+            urlNow(doc, "oauth.start", mapOf("provider" to provider)).toHttpUrl().newBuilder()
                 .addQueryParameter("publishable_key", key)
                 .addQueryParameter("redirect_uri", redirectUri)
         if (!state.isNullOrEmpty()) url.addQueryParameter("state", state)
@@ -587,8 +627,8 @@ public class FoxLoginClient(
      */
     public suspend fun exchangeGoogleCode(code: String, region: String? = null): SignInResult {
         val body = buildJsonObject { put("code", code) }.toString()
-        val host = if (region.isNullOrEmpty()) baseUrl else hostOf(region)
-        return completeSignIn("/v1/client/oauth/token", body, host)
+        val host = if (region.isNullOrEmpty()) null else hostOf(region)
+        return completeSignIn("client.oauth.token", body, host)
     }
 
     /**
@@ -612,7 +652,7 @@ public class FoxLoginClient(
                 if (country != null) put("country", country)
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
-        return completeSignIn("/v1/client/oauth/complete", body)
+        return completeSignIn("client.oauth.complete", body)
     }
 
     /**
@@ -627,8 +667,8 @@ public class FoxLoginClient(
                 put("code", code)
                 if (!factor.isNullOrEmpty()) put("factor", factor)
             }.toString()
-        val host = mfaHosts[mfaToken] ?: baseUrl
-        val result = post("/v1/client/sign_in/mfa", body, host) { json.decodeFromString<Session>(it) }
+        val host = mfaHosts[mfaToken] ?: entryHost()
+        val result = post("client.sign_in.mfa", body, host) { json.decodeFromString<Session>(it) }
         mfaHosts.remove(mfaToken)
         save(result.user, result.toTokenPair(), host)
         return result.user
@@ -640,7 +680,7 @@ public class FoxLoginClient(
      * sign-in in an application that requires 2FA. Not active until [enableTotp].
      */
     public suspend fun setupTotp(mfaToken: String? = null): TotpSetup =
-        mfaCall("/v1/client/mfa/totp/setup", emptyMap(), mfaToken) { json.decodeFromString<TotpSetup>(it) }
+        mfaCall("client.mfa.totp.setup", emptyMap(), mfaToken) { json.decodeFromString<TotpSetup>(it) }
 
     /**
      * Turns 2FA on with the first [code] from the authenticator app. Returns the one-time recovery
@@ -649,10 +689,10 @@ public class FoxLoginClient(
      * signed-in user.
      */
     public suspend fun enableTotp(code: String, mfaToken: String? = null): TotpEnabled {
-        val r = mfaCall("/v1/client/mfa/totp/enable", mapOf("code" to code), mfaToken) { json.decodeFromString<TotpEnableResponse>(it) }
+        val r = mfaCall("client.mfa.totp.enable", mapOf("code" to code), mfaToken) { json.decodeFromString<TotpEnableResponse>(it) }
         var user: User? = null
         if (mfaToken != null && r.user != null && r.accessToken != null) {
-            val host = mfaHosts[mfaToken] ?: baseUrl
+            val host = mfaHosts[mfaToken] ?: entryHost()
             mfaHosts.remove(mfaToken)
             val tokens =
                 TokenPair(
@@ -670,12 +710,12 @@ public class FoxLoginClient(
 
     /** Turns 2FA off for the signed-in user; needs a current [code] (or a recovery code). */
     public suspend fun disableTotp(code: String) {
-        mfaCall<Unit>("/v1/client/mfa/totp/disable", mapOf("code" to code), null) { }
+        mfaCall<Unit>("client.mfa.totp.disable", mapOf("code" to code), null) { }
     }
 
     /** A 2FA call with the access token, or (during a sign-in) with the setup `mfaToken` in the body. */
     private suspend fun <T> mfaCall(
-        path: String,
+        operation: String,
         fields: Map<String, String>,
         mfaToken: String?,
         emptyValue: T? = null,
@@ -687,24 +727,25 @@ public class FoxLoginClient(
                     for ((k, v) in fields) put(k, v)
                     put("mfa_token", mfaToken)
                 }.toString()
-            return post(path, body, mfaHosts[mfaToken] ?: baseUrl, emptyValue, decode)
+            return post(operation, body, mfaHosts[mfaToken], emptyValue, decode = decode)
         }
         val body = buildJsonObject { for ((k, v) in fields) put(k, v) }.toString()
-        return authed("POST", path, body, emptyValue, decode)
+        return authed(operation, body, emptyValue, decode = decode)
     }
 
     /** A call for the signed-in user, at their region. Throws `signed_out` (401) without a session. */
     private suspend fun <T> authed(
-        method: String,
-        path: String,
+        operation: String,
         body: String?,
         emptyValue: T? = null,
+        params: Map<String, String> = emptyMap(),
         decode: (String) -> T,
     ): T {
         val token = getToken() ?: throw signedOut()
+        val op = resolve(operation, params)
         return atAccountHost(
-            method = method,
-            path = path,
+            method = op.method,
+            path = op.path,
             headers = mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $token"),
             body = body,
             emptyValue = emptyValue,
@@ -718,11 +759,12 @@ public class FoxLoginClient(
      * "mfa_token"}` (nothing stored, [SignInResult.MfaRequired] / [SignInResult.MfaSetupRequired]
      * returned).
      */
-    private suspend fun completeSignIn(path: String, body: String, host: String = baseUrl): SignInResult {
-        val r = post(path, body, host) { json.decodeFromString<SignInResponse>(it) }
+    private suspend fun completeSignIn(operation: String, body: String, host: String? = null): SignInResult {
+        val at = host ?: entryHost()
+        val r = post(operation, body, at) { json.decodeFromString<SignInResponse>(it) }
         if (r.status == "mfa_required" || r.status == "mfa_setup_required") {
             val mfaToken = requireNotNull(r.mfaToken)
-            mfaHosts[mfaToken] = host
+            mfaHosts[mfaToken] = at
             val factors = r.factors ?: emptyList()
             return if (r.status == "mfa_required") {
                 SignInResult.MfaRequired(mfaToken, factors)
@@ -740,7 +782,7 @@ public class FoxLoginClient(
                 expiresIn = requireNotNull(r.expiresIn),
             )
         // The session belongs to the user's region (a Google sign-up may be created elsewhere).
-        save(user, tokens, if (user.region.isNotEmpty()) hostOf(user.region) else host)
+        save(user, tokens, if (user.region.isNotEmpty()) hostOf(user.region) else at)
         return SignInResult.SignedIn(user)
     }
 
@@ -780,7 +822,7 @@ public class FoxLoginClient(
         val body = buildJsonObject { put("refresh_token", current.refreshToken) }.toString()
         return try {
             val tokens =
-                atAccountHost("POST", "/v1/client/token", mapOf("X-Fox-Publishable-Key" to key), body) {
+                atAccount("client.token.refresh", mapOf("X-Fox-Publishable-Key" to key), body) {
                     json.decodeFromString<TokenPair>(it)
                 }
             save(current.user, tokens)
@@ -799,7 +841,7 @@ public class FoxLoginClient(
     public suspend fun getProfile(): User {
         val token = getToken() ?: throw signedOut()
         val user =
-            atAccountHost("GET", "/v1/client/profile", authHeaders(token), null) {
+            atAccount("client.profile.get", authHeaders(token), null) {
                 json.decodeFromString<User>(it)
             }
         updateStoredUser(user)
@@ -825,7 +867,7 @@ public class FoxLoginClient(
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
         val user =
-            atAccountHost("PATCH", "/v1/client/profile", authHeaders(token), body) {
+            atAccount("client.profile.update", authHeaders(token), body) {
                 json.decodeFromString<User>(it)
             }
         updateStoredUser(user)
@@ -863,41 +905,156 @@ public class FoxLoginClient(
         if (current != null) {
             runCatching {
                 val body = buildJsonObject { put("refresh_token", current.refreshToken) }.toString()
-                post<Unit>("/v1/client/sign_out", body, host) { }
+                post<Unit>("client.sign_out", body, host) { }
             }
         }
+    }
+
+    // ---- Discovery: hosts and paths ----
+
+    /**
+     * The discovery document in use: the copy this client holds (fetched on first use, refreshed
+     * after its `max-age`), or `null` while the built-in hosts and paths are used because no copy
+     * could be fetched.
+     */
+    public suspend fun discoveryDocument(): DiscoveryDocument? = discovery.current()
+
+    /**
+     * Fetches the discovery document now (with `If-None-Match` when a copy is held) and returns
+     * the copy in use afterwards. A failure keeps the previous copy; it never throws.
+     */
+    public suspend fun refreshDiscovery(): DiscoveryDocument? = discovery.refresh()
+
+    /**
+     * Sends any end-user operation of the discovery document by its `operationId`
+     * (`client.sessions.list`, an operation newer than this package, ...), with the same
+     * headers, authentication and errors as the typed methods. [params] fill the `{name}`
+     * placeholders of the path, [query] is added to the URL, [body] (a map, list, string, number
+     * or `JsonElement`) is sent as JSON. Signed in, the call goes to the account's region with
+     * the access token (following one `409 wrong_region`); signed out, to the entry host.
+     * Returns the decoded JSON answer, or `null` for an empty one.
+     *
+     * Throws [FoxLoginError] `unknown_operation` for a name neither the document nor this SDK
+     * knows, `invalid_request` for a missing path parameter, and `operation_not_callable` for an
+     * operation that is not an end-user API call (a `hosted` page: use [operationUrl]; a
+     * `management` or `callback` operation).
+     */
+    public suspend fun request(
+        operation: String,
+        params: Map<String, String> = emptyMap(),
+        query: Map<String, String> = emptyMap(),
+        body: Any? = null,
+    ): JsonElement? {
+        val op = operationOf(operation)
+        if (op.server != "region") throw notCallable(operation, op.server)
+        val path = fillPath(op.path, params) + queryString(query)
+        val encoded = body?.let { toJsonElement(it).toString() }
+        val decode: (String) -> JsonElement = { json.parseToJsonElement(it) }
+        ensureLoaded()
+        val token = if (session != null) getToken() else null
+        val answer =
+            if (token != null) {
+                atAccountHost(op.method, path, authHeaders(token), encoded, JsonNull, decode)
+            } else {
+                http.send("${entryHost()}$path", mapOf("X-Fox-Publishable-Key" to key), encoded, op.method, JsonNull, decode)
+            }
+        return answer.takeIf { it !is JsonNull }
+    }
+
+    /**
+     * The full URL of an operation of the discovery document, for pages the browser opens
+     * (`hosted.sign_in`, `oauth.start`, ...): at the account's region when signed in, else at
+     * the entry host. Throws like [request]; `management` and `callback` operations throw
+     * `operation_not_callable`.
+     */
+    public suspend fun operationUrl(
+        operation: String,
+        params: Map<String, String> = emptyMap(),
+        query: Map<String, String> = emptyMap(),
+    ): String {
+        val op = operationOf(operation)
+        if (op.server != "region" && op.server != "hosted") throw notCallable(operation, op.server)
+        ensureLoaded()
+        val host = if (session != null) sessionHost() else entryHost()
+        return host + fillPath(op.path, params) + queryString(query)
+    }
+
+    /** The operation named [id]: from the discovery document, else this SDK's built-in table. */
+    private suspend fun operationOf(id: String): DiscoveryOperation =
+        discovery.current()?.operations?.get(id) ?: BUILT_IN_OPERATIONS[id] ?: throw unknownOperation(id)
+
+    private class ResolvedOperation(val method: String, val path: String)
+
+    /** Method and path (placeholders filled in) of [operation]. */
+    private suspend fun resolve(operation: String, params: Map<String, String> = emptyMap()): ResolvedOperation {
+        val op = operationOf(operation)
+        return ResolvedOperation(op.method, fillPath(op.path, params))
+    }
+
+    /** [atAccountHost] for an operation of the document. */
+    private suspend fun <T> atAccount(
+        operation: String,
+        headers: Map<String, String>,
+        body: String?,
+        decode: (String) -> T,
+    ): T {
+        val op = resolve(operation)
+        return atAccountHost(op.method, op.path, headers, body, decode = decode)
+    }
+
+    /**
+     * The entry host: [baseUrl] when the developer set it, else an override of the key's region,
+     * else that region's host in the discovery document, else `https://<region>.auth.foxlogin.app`.
+     */
+    private suspend fun entryHost(): String = entryHostOf(discovery.current())
+
+    private fun entryHostOf(doc: DiscoveryDocument?): String =
+        explicitBaseUrl ?: hostOverrides[entryRegion] ?: doc?.regions?.get(entryRegion)?.host ?: baseUrl
+
+    /** URL of [operation] at the entry host, from the copy held now (for builders that cannot suspend). */
+    private fun urlNow(doc: DiscoveryDocument?, operation: String, params: Map<String, String>): String {
+        val op = doc?.operations?.get(operation) ?: BUILT_IN_OPERATIONS.getValue(operation)
+        return entryHostOf(doc) + fillPath(op.path, params)
     }
 
     /** Releases background resources held for in-flight refresh coordination. */
     public fun close() {
         refreshScope.cancel()
+        discovery.close()
     }
 
+    /**
+     * Sends [operation] (method and path from the discovery document) with the publishable key to
+     * [host] (`null`: the entry host).
+     */
     private suspend fun <T> post(
-        path: String,
+        operation: String,
         body: String?,
-        host: String = baseUrl,
+        host: String? = null,
         emptyValue: T? = null,
+        params: Map<String, String> = emptyMap(),
         decode: (String) -> T,
-    ): T =
-        http.send(
-            url = "$host$path",
+    ): T {
+        val op = resolve(operation, params)
+        return http.send(
+            url = "${host ?: entryHost()}${op.path}",
             headers = mapOf("X-Fox-Publishable-Key" to key),
             body = body,
-            method = "POST",
+            method = op.method,
             emptyValue = emptyValue,
             decode = decode,
         )
+    }
 
-    private suspend fun postStatus(path: String, body: String?, host: String, default: String): StatusResult =
-        post(path, body, host, StatusResult(default)) { json.decodeFromString<StatusResult>(it) }
+    private suspend fun postStatus(operation: String, body: String?, host: String?, default: String): StatusResult =
+        post(operation, body, host, StatusResult(default)) { json.decodeFromString<StatusResult>(it) }
 
     private fun decodeStatus(text: String): StatusResult = json.decodeFromString<StatusResult>(text)
 
     /** The host of the region a token names (`prt_tr_…`, `fit_eu_…`), or the entry host. */
     private suspend fun hostOfToken(token: String, prefix: String): String {
-        val m = TOKEN_REGION_PATTERN.find(token) ?: return baseUrl
-        return if (m.groupValues[1] == prefix) hostOf(m.groupValues[2]) else baseUrl
+        val m = TOKEN_REGION_PATTERN.find(token) ?: return entryHost()
+        return if (m.groupValues[1] == prefix) hostOf(m.groupValues[2]) else entryHost()
     }
 
     /**
@@ -949,13 +1106,13 @@ public class FoxLoginClient(
             )
         }
         val body = buildJsonObject { put("email", email); put("country", country) }.toString()
-        var host = hostOf(regionForCountry(country))
+        var host = signUpHost(country)
         val result =
             try {
-                postStatus("/v1/client/sign_up/start", body, host, "verification_sent")
+                postStatus("client.sign_up.start", body, host, "verification_sent")
             } catch (e: FoxLoginError) {
                 host = wrongRegionHost(e) ?: throw e
-                postStatus("/v1/client/sign_up/start", body, host, "verification_sent")
+                postStatus("client.sign_up.start", body, host, "verification_sent")
             }
         emailHosts[email.trim().lowercase()] = host
         return result
@@ -967,7 +1124,7 @@ public class FoxLoginClient(
      */
     public suspend fun checkSignUpCode(email: String, code: String): StatusResult {
         val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return postStatus("/v1/client/sign_up/code", body, hostForEmail(email), "code_valid")
+        return postStatus("client.sign_up.code", body, hostForEmail(email), "code_valid")
     }
 
     /**
@@ -992,7 +1149,7 @@ public class FoxLoginClient(
                 if (name != null) put("name", name)
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
-        return completeSignIn("/v1/client/sign_up/complete", body, hostForEmail(email))
+        return completeSignIn("client.sign_up.complete", body, hostForEmail(email))
     }
 
     // ---- Password reset by link ----
@@ -1000,13 +1157,13 @@ public class FoxLoginClient(
     /** Whether the token of a password reset link (`prt_…`) is still usable: resolves to `valid`. */
     public suspend fun checkPasswordResetLink(token: String): StatusResult {
         val body = buildJsonObject { put("token", token) }.toString()
-        return postStatus("/v1/client/password_reset/link/check", body, hostOfToken(token, "prt"), "valid")
+        return postStatus("client.password_reset.link.check", body, hostOfToken(token, "prt"), "valid")
     }
 
     /** Sets the new [password] with the token of a reset link, ends all other sessions and signs in. */
     public suspend fun confirmPasswordResetLink(token: String, password: String): SignInResult {
         val body = buildJsonObject { put("token", token); put("password", password) }.toString()
-        return completeSignIn("/v1/client/password_reset/link/confirm", body, hostOfToken(token, "prt"))
+        return completeSignIn("client.password_reset.link.confirm", body, hostOfToken(token, "prt"))
     }
 
     // ---- Step-up ----
@@ -1033,7 +1190,7 @@ public class FoxLoginClient(
             buildJsonObject {
                 if (hasPassword) put("password", password) else put("code", code)
             }.toString()
-        val r = authed("POST", "/v1/client/step_up", body) { json.decodeFromString<StepUpResponse>(it) }
+        val r = authed("client.step_up", body) { json.decodeFromString<StepUpResponse>(it) }
         val current = session
         if (current != null && !r.accessToken.isNullOrEmpty()) {
             val stored =
@@ -1060,9 +1217,9 @@ public class FoxLoginClient(
         val decode: (String) -> InvitationInfo = { json.decodeFromString<InvitationInfo>(it) }
         val host = hostOfToken(token, "fit")
         return try {
-            post("/v1/client/invitations/lookup", body, host, decode = decode)
+            post("client.invitations.lookup", body, host, decode = decode)
         } catch (e: FoxLoginError) {
-            post("/v1/client/invitations/lookup", body, wrongRegionHost(e) ?: throw e, decode = decode)
+            post("client.invitations.lookup", body, wrongRegionHost(e) ?: throw e, decode = decode)
         }
     }
 
@@ -1087,9 +1244,9 @@ public class FoxLoginClient(
             }.toString()
         val host = hostOfToken(token, "fit")
         return try {
-            completeSignIn("/v1/client/invitations/accept", body, host)
+            completeSignIn("client.invitations.accept", body, host)
         } catch (e: FoxLoginError) {
-            completeSignIn("/v1/client/invitations/accept", body, wrongRegionHost(e) ?: throw e)
+            completeSignIn("client.invitations.accept", body, wrongRegionHost(e) ?: throw e)
         }
     }
 
@@ -1102,7 +1259,7 @@ public class FoxLoginClient(
      */
     public suspend fun sendMagicLink(email: String, redirectUri: String): StatusResult {
         val body = buildJsonObject { put("email", email); put("redirect_uri", redirectUri) }.toString()
-        return postStatus("/v1/client/sign_in/magic_link", body, hostForEmail(email), "link_sent")
+        return postStatus("client.sign_in.magic_link", body, hostForEmail(email), "link_sent")
     }
 
     /**
@@ -1112,8 +1269,8 @@ public class FoxLoginClient(
      */
     public suspend fun signInWithMagicLink(token: String, region: String? = null): SignInResult {
         val body = buildJsonObject { put("token", token) }.toString()
-        val host = if (region.isNullOrBlank()) baseUrl else hostOf(region)
-        return completeSignIn("/v1/client/sign_in/magic_link/verify", body, host)
+        val host = if (region.isNullOrBlank()) null else hostOf(region)
+        return completeSignIn("client.sign_in.magic_link.verify", body, host)
     }
 
     // ---- SMS two-factor ----
@@ -1124,7 +1281,7 @@ public class FoxLoginClient(
      */
     public suspend fun sendMfaSmsCode(mfaToken: String): StatusResult {
         val body = buildJsonObject { put("mfa_token", mfaToken) }.toString()
-        return postStatus("/v1/client/sign_in/mfa/sms", body, mfaHosts[mfaToken] ?: baseUrl, "code_sent")
+        return postStatus("client.sign_in.mfa.sms", body, mfaHosts[mfaToken], "code_sent")
     }
 
     /**
@@ -1134,7 +1291,7 @@ public class FoxLoginClient(
      */
     public suspend fun setupSmsMfa(phone: String, mfaToken: String? = null): StatusResult {
         val normalized = normalizePhone(phone) ?: throw invalidPhone()
-        return mfaCall("/v1/client/mfa/sms/setup", mapOf("phone" to normalized), mfaToken, StatusResult("code_sent"), ::decodeStatus)
+        return mfaCall("client.mfa.sms.setup", mapOf("phone" to normalized), mfaToken, StatusResult("code_sent"), ::decodeStatus)
     }
 
     /**
@@ -1142,10 +1299,10 @@ public class FoxLoginClient(
      * finishes too: the session is stored and [SmsMfaEnabled.user] is the signed-in user.
      */
     public suspend fun enableSmsMfa(code: String, mfaToken: String? = null): SmsMfaEnabled {
-        val r = mfaCall("/v1/client/mfa/sms/enable", mapOf("code" to code), mfaToken) { json.decodeFromString<SmsEnableResponse>(it) }
+        val r = mfaCall("client.mfa.sms.enable", mapOf("code" to code), mfaToken) { json.decodeFromString<SmsEnableResponse>(it) }
         var user: User? = null
         if (mfaToken != null && r.user != null && r.accessToken != null) {
-            val host = mfaHosts[mfaToken] ?: baseUrl
+            val host = mfaHosts[mfaToken] ?: entryHost()
             mfaHosts.remove(mfaToken)
             val tokens =
                 TokenPair(
@@ -1163,11 +1320,11 @@ public class FoxLoginClient(
 
     /** Texts a code to the signed-in user's two-factor phone (to remove the factor, or for [stepUp]). */
     public suspend fun sendSmsMfaCode(): StatusResult =
-        mfaCall("/v1/client/mfa/sms/send", emptyMap(), null, StatusResult("code_sent"), ::decodeStatus)
+        mfaCall("client.mfa.sms.send", emptyMap(), null, StatusResult("code_sent"), ::decodeStatus)
 
     /** Turns SMS two-factor off for the signed-in user; needs a current [code]. */
     public suspend fun removeSmsMfa(code: String) {
-        mfaCall<Unit>("/v1/client/mfa/sms/remove", mapOf("code" to code), null) { }
+        mfaCall<Unit>("client.mfa.sms.remove", mapOf("code" to code), null) { }
     }
 
     // ---- Passkeys ----
@@ -1177,7 +1334,7 @@ public class FoxLoginClient(
 
     /** Step 1 of the signed-in user adding a passkey: the creation options. */
     public suspend fun startPasskeyRegistration(): PasskeyChallenge =
-        authed("POST", "/v1/client/passkeys/register/start", null) { json.decodeFromString<PasskeyChallenge>(it) }
+        authed("client.passkeys.register.start", null) { json.decodeFromString<PasskeyChallenge>(it) }
 
     /** Step 2: the authenticator's answer ([credential]). [name] `null` lets the server name it. Returns the new passkey. */
     public suspend fun finishPasskeyRegistration(passkeyToken: String, credential: JsonElement, name: String? = null): Passkey {
@@ -1187,7 +1344,7 @@ public class FoxLoginClient(
                 put("credential", credential)
                 if (!name.isNullOrEmpty()) put("name", name)
             }.toString()
-        return authed("POST", "/v1/client/passkeys/register/finish", body) { json.decodeFromString<Passkey>(it) }
+        return authed("client.passkeys.register.finish", body) { json.decodeFromString<Passkey>(it) }
     }
 
     /** [finishPasskeyRegistration] with the credential as JSON text (Android's `registrationResponseJson`). */
@@ -1196,27 +1353,27 @@ public class FoxLoginClient(
 
     /** The signed-in user's passkeys. */
     public suspend fun listPasskeys(): List<Passkey> =
-        authed("GET", "/v1/client/passkeys", null, PasskeyList()) { json.decodeFromString<PasskeyList>(it) }.data
+        authed("client.passkeys.list", null, PasskeyList()) { json.decodeFromString<PasskeyList>(it) }.data
 
     /** Renames one of the signed-in user's passkeys. */
     public suspend fun renamePasskey(id: String, name: String): Passkey {
         val body = buildJsonObject { put("name", name) }.toString()
-        return authed("PATCH", "/v1/client/passkeys/${pathSegment(id)}", body) { json.decodeFromString<Passkey>(it) }
+        return authed("client.passkeys.update", body, params = mapOf("passkey_id" to id)) { json.decodeFromString<Passkey>(it) }
     }
 
     /** Removes one of the signed-in user's passkeys. */
     public suspend fun deletePasskey(id: String) {
-        authed<Unit>("DELETE", "/v1/client/passkeys/${pathSegment(id)}", null) { }
+        authed<Unit>("client.passkeys.delete", null, params = mapOf("passkey_id" to id)) { }
     }
 
     /** Starts a sign-in with a passkey, with no email typed: the request options. */
     public suspend fun startPasskeySignIn(): PasskeyChallenge =
-        post("/v1/client/sign_in/passkey", null) { json.decodeFromString<PasskeyChallenge>(it) }
+        post("client.sign_in.passkey", null) { json.decodeFromString<PasskeyChallenge>(it) }
 
     /** Sends the authenticator's answer and signs the user in. */
     public suspend fun finishPasskeySignIn(passkeyToken: String, credential: JsonElement): SignInResult {
         val body = buildJsonObject { put("passkey_token", passkeyToken); put("credential", credential) }.toString()
-        return completeSignIn("/v1/client/sign_in/passkey/verify", body, baseUrl)
+        return completeSignIn("client.sign_in.passkey.verify", body)
     }
 
     /** [finishPasskeySignIn] with the credential as JSON text (Android's `authenticationResponseJson`). */
@@ -1229,7 +1386,7 @@ public class FoxLoginClient(
      */
     public suspend fun startPasskeyMfa(mfaToken: String): PasskeyChallenge {
         val body = buildJsonObject { put("mfa_token", mfaToken) }.toString()
-        return post("/v1/client/sign_in/mfa/passkey", body, mfaHosts[mfaToken] ?: baseUrl) { json.decodeFromString<PasskeyChallenge>(it) }
+        return post("client.sign_in.mfa.passkey", body, mfaHosts[mfaToken]) { json.decodeFromString<PasskeyChallenge>(it) }
     }
 
     /** Uses the passkey as the second factor: finishes the sign-in, stores the session and returns the user. */
@@ -1240,8 +1397,8 @@ public class FoxLoginClient(
                 put("passkey_token", passkeyToken)
                 put("credential", credential)
             }.toString()
-        val host = mfaHosts[mfaToken] ?: baseUrl
-        val s = post("/v1/client/sign_in/mfa/passkey/verify", body, host) { json.decodeFromString<Session>(it) }
+        val host = mfaHosts[mfaToken] ?: entryHost()
+        val s = post("client.sign_in.mfa.passkey.verify", body, host) { json.decodeFromString<Session>(it) }
         mfaHosts.remove(mfaToken)
         save(s.user, s.toTokenPair(), host)
         return s.user
@@ -1262,8 +1419,6 @@ public class FoxLoginClient(
                 details = mapOf("field" to "credential"),
             )
         }
-
-    private fun pathSegment(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     // ---- Hosted pages ----
 
@@ -1292,8 +1447,14 @@ public class FoxLoginClient(
         if (state.isEmpty()) {
             throw FoxLoginError(status = 0, code = "invalid_state", message = "state is required: keep it and compare it on return.")
         }
+        val operation =
+            when (page) {
+                "sign-up" -> "hosted.sign_up"
+                "reset-password" -> "hosted.reset_password"
+                else -> "hosted.sign_in"
+            }
         val url =
-            "$baseUrl/hosted/$page".toHttpUrl().newBuilder()
+            urlNow(discovery.peek(), operation, emptyMap()).toHttpUrl().newBuilder()
                 .addQueryParameter("publishable_key", key)
                 .addQueryParameter("redirect_uri", redirectUri)
                 .addQueryParameter("state", state)
@@ -1315,8 +1476,8 @@ public class FoxLoginClient(
                 put("code_verifier", codeVerifier)
                 put("redirect_uri", redirectUri)
             }.toString()
-        val host = if (region.isNullOrBlank()) baseUrl else hostOf(region)
-        return completeSignIn("/v1/client/hosted/token", body, host)
+        val host = if (region.isNullOrBlank()) null else hostOf(region)
+        return completeSignIn("client.hosted.token", body, host)
     }
 
     /**
@@ -1345,7 +1506,7 @@ public class FoxLoginClient(
         val s = session ?: return null
         val sessionId = s.sessionId?.takeIf { it.isNotEmpty() } ?: return null
         val url =
-            "${sessionHost()}/hosted/sign-out".toHttpUrl().newBuilder()
+            "${sessionHost()}${resolve("hosted.sign_out").path}".toHttpUrl().newBuilder()
                 .addQueryParameter("publishable_key", key)
                 .addQueryParameter("redirect_uri", redirectUri)
                 .addQueryParameter("session_id", sessionId)
@@ -1381,3 +1542,44 @@ private fun queryOf(url: String): Map<String, String> {
     }
     return out
 }
+
+private fun unknownOperation(id: String): FoxLoginError =
+    FoxLoginError(status = 0, code = "unknown_operation", message = "No operation named $id in the discovery document or this SDK.")
+
+private fun notCallable(id: String, server: String): FoxLoginError =
+    FoxLoginError(
+        status = 0,
+        code = "operation_not_callable",
+        message = "$id is served by the $server server; this client calls only end-user (region) operations.",
+    )
+
+/** [value] percent-encoded as one path segment: only `A-Z a-z 0-9 - . _ ~` stay as they are. */
+internal fun encodePathSegment(value: String): String {
+    val out = StringBuilder()
+    for (b in value.toByteArray(Charsets.UTF_8)) {
+        val c = b.toInt() and 0xff
+        val ch = c.toChar()
+        if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '.' || ch == '_' || ch == '~') {
+            out.append(ch)
+        } else {
+            out.append('%').append("0123456789ABCDEF"[c shr 4]).append("0123456789ABCDEF"[c and 15])
+        }
+    }
+    return out.toString()
+}
+
+private val PLACEHOLDER = Regex("\\{([^}/]+)\\}")
+
+/** [template] with every `{name}` replaced by the encoded value of [params]; a missing one throws `invalid_request`. */
+internal fun fillPath(template: String, params: Map<String, String>): String =
+    PLACEHOLDER.replace(template) { m ->
+        val name = m.groupValues[1]
+        val value =
+            params[name]
+                ?: throw FoxLoginError(status = 0, code = "invalid_request", message = "The path parameter $name is missing.")
+        encodePathSegment(value)
+    }
+
+/** `?k=v&…` with every name and value percent-encoded; empty for no parameters. */
+internal fun queryString(query: Map<String, String>): String =
+    if (query.isEmpty()) "" else query.entries.joinToString("&", prefix = "?") { (k, v) -> "${encodePathSegment(k)}=${encodePathSegment(v)}" }

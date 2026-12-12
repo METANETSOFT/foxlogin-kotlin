@@ -12,7 +12,11 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.RecordedRequest
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -46,12 +50,39 @@ class FoxLoginClientTest {
         )
 
     private lateinit var server: MockWebServer
+    private val queue = QueueDispatcher()
+
+    /** Requests for the discovery document: answered 404 here (built-in hosts and paths), not from the queue. */
+    private val discoveryRequests = AtomicInteger()
 
     @BeforeTest
     fun start() {
         server = MockWebServer()
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    if (request.requestUrl?.encodedPath == DISCOVERY_PATH) {
+                        discoveryRequests.incrementAndGet()
+                        MockResponse().setResponseCode(404)
+                    } else {
+                        queue.dispatch(request)
+                    }
+            }
         server.start()
     }
+
+    private fun enqueue(response: MockResponse) = queue.enqueueResponse(response)
+
+    /** The next request that is not for the discovery document. */
+    private fun takeApiRequest(): RecordedRequest {
+        while (true) {
+            val r = server.takeRequest()
+            if (r.requestUrl?.encodedPath != DISCOVERY_PATH) return r
+        }
+    }
+
+    /** Requests other than for the discovery document. */
+    private fun apiRequestCount(): Int = server.requestCount - discoveryRequests.get()
 
     @AfterTest
     fun stop() {
@@ -120,8 +151,8 @@ class FoxLoginClientTest {
     @Test
     fun `sign-in stores the session and sends the publishable key header`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, sessionJson()))
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, sessionJson()))
 
             val fox = newClient()
             val result = fox.signIn(email = "a@b.com", password = "pw")
@@ -129,8 +160,8 @@ class FoxLoginClientTest {
             val signedInUser = (result as SignInResult.SignedIn).user
             assertEquals("usr_eu_1", signedInUser.id)
 
-            assertEquals("/v1/client/locate", server.takeRequest().requestUrl?.encodedPath)
-            val recorded = server.takeRequest()
+            assertEquals("/v1/client/locate", takeApiRequest().requestUrl?.encodedPath)
+            val recorded = takeApiRequest()
             assertEquals("/v1/client/sign_in", recorded.requestUrl?.encodedPath)
             assertEquals("pk_live_eu_x", recorded.getHeader("X-Fox-Publishable-Key"))
 
@@ -144,9 +175,9 @@ class FoxLoginClientTest {
     @Test
     fun `concurrent getToken calls share exactly one refresh HTTP call`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 30)))
-            server.enqueue(jsonResponse(200, tokenPairJson(accessToken = "at2", refreshToken = "rt2")))
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 30)))
+            enqueue(jsonResponse(200, tokenPairJson(accessToken = "at2", refreshToken = "rt2")))
 
             val fox = newClient()
             fox.signIn(email = "a@b.com", password = "pw")
@@ -160,11 +191,11 @@ class FoxLoginClientTest {
 
             assertEquals(listOf("at2", "at2", "at2"), tokens)
 
-            server.takeRequest() // locate
-            server.takeRequest() // sign_in
-            val refreshRequest = server.takeRequest()
+            takeApiRequest() // locate
+            takeApiRequest() // sign_in
+            val refreshRequest = takeApiRequest()
             assertEquals("/v1/client/token", refreshRequest.requestUrl?.encodedPath)
-            assertEquals(3, server.requestCount, "expected exactly one request to /v1/client/token")
+            assertEquals(3, apiRequestCount(), "expected exactly one request to /v1/client/token")
 
             fox.close()
         }
@@ -172,9 +203,9 @@ class FoxLoginClientTest {
     @Test
     fun `a 401 on refresh signs out`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 1)))
-            server.enqueue(
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at1", refreshToken = "rt1", expiresIn = 1)))
+            enqueue(
                 jsonResponse(401, """{"error":{"code":"invalid_refresh_token","message":"expired"}}"""),
             )
 
@@ -190,7 +221,7 @@ class FoxLoginClientTest {
     @Test
     fun `a 429 with Retry-After surfaces on FoxLoginError`() =
         runTest {
-            server.enqueue(
+            enqueue(
                 jsonResponse(429, """{"error":{"code":"rate_limited","message":"slow","retryable":true}}""")
                     .setHeader("Retry-After", "60"),
             )
@@ -210,11 +241,11 @@ class FoxLoginClientTest {
     @Test
     fun `passwordless and reset calls hit the right paths and store the session`() =
         runTest {
-            server.enqueue(locateResponse()) // asked once, then cached for the address
-            server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
-            server.enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at8", refreshToken = "rt8")))
+            enqueue(locateResponse()) // asked once, then cached for the address
+            enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
+            enqueue(jsonResponse(202, """{"status":"code_sent"}"""))
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at8", refreshToken = "rt8")))
 
             val fox = newClient(publishableKey = "pk_live_tr_x")
 
@@ -226,15 +257,15 @@ class FoxLoginClientTest {
             fox.confirmPasswordReset(email = "a@b.com", code = "654321", password = "new-password")
             assertEquals("at8", fox.getToken())
 
-            assertEquals(5, server.requestCount)
+            assertEquals(5, apiRequestCount())
         }
 
     @Test
     fun `mfa_required is returned, nothing is stored, and verifyMfa finishes the sign-in`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, """{"status":"mfa_required","mfa_token":"mfa_abc"}"""))
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at9", refreshToken = "rt9")))
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, """{"status":"mfa_required","mfa_token":"mfa_abc"}"""))
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at9", refreshToken = "rt9")))
 
             val fox = newClient()
 
@@ -248,17 +279,17 @@ class FoxLoginClientTest {
             assertEquals("usr_eu_1", user.id)
             assertEquals("at9", fox.getToken())
 
-            server.takeRequest() // locate
-            server.takeRequest() // sign_in
-            val mfaRequest = server.takeRequest() // sign_in/mfa
+            takeApiRequest() // locate
+            takeApiRequest() // sign_in
+            val mfaRequest = takeApiRequest() // sign_in/mfa
             assertEquals("/v1/client/sign_in/mfa", mfaRequest.requestUrl?.encodedPath)
         }
 
     @Test
     fun `google - start URL, redirect parsing, code exchange, country step`() =
         runTest {
-            server.enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
-            server.enqueue(
+            enqueue(jsonResponse(200, sessionJson(accessToken = "at7", refreshToken = "rt7")))
+            enqueue(
                 jsonResponse(
                     200,
                     testJson.encodeToString(
@@ -289,7 +320,7 @@ class FoxLoginClientTest {
             val ok = parseGoogleRedirect("myapp://auth?fox_code=fx1&state=s1", expectedState = "s1")!!
             assertTrue(fox.exchangeGoogleCode(ok.code!!) is SignInResult.SignedIn)
             assertEquals("at7", fox.getToken())
-            val tokenRequest = server.takeRequest()
+            val tokenRequest = takeApiRequest()
             assertEquals("/v1/client/oauth/token", tokenRequest.requestUrl?.encodedPath)
             assertEquals("""{"code":"fx1"}""", tokenRequest.body.readUtf8())
             assertEquals("pk_live_eu_x", tokenRequest.getHeader("X-Fox-Publishable-Key"))
@@ -299,7 +330,7 @@ class FoxLoginClientTest {
             val done = fox.completeGoogleSignUp(ticket = country.ticket!!, country = "TR") as SignInResult.SignedIn
             assertEquals("TR", done.user.country)
             assertEquals("ayse", done.user.profile?.get("username")?.toString()?.trim('"'))
-            assertEquals("""{"ticket":"fxc_1","country":"TR"}""", server.takeRequest().body.readUtf8())
+            assertEquals("""{"ticket":"fxc_1","country":"TR"}""", takeApiRequest().body.readUtf8())
 
             assertEquals("access_denied", parseGoogleRedirect("myapp://auth?fox_error=access_denied")!!.error)
         }
@@ -307,7 +338,7 @@ class FoxLoginClientTest {
     @Test
     fun `app config, sign-up profile and field errors`() =
         runTest {
-            server.enqueue(
+            enqueue(
                 jsonResponse(
                     200,
                     """{"id":"app_1","name":"A","region":"EU","sign_in":{"password":true,"email_code":false},""" +
@@ -316,14 +347,14 @@ class FoxLoginClientTest {
                         """"country_restriction":{"mode":"all","countries":[]}}""",
                 ),
             )
-            server.enqueue(jsonResponse(202, """{"status":"verification_sent"}"""))
-            server.enqueue(
+            enqueue(jsonResponse(202, """{"status":"verification_sent"}"""))
+            enqueue(
                 jsonResponse(409, """{"error":{"code":"field_taken","message":"Taken","details":{"field":"username"}}}"""),
             )
 
             val fox = newClient()
             val app = fox.getAppConfig()
-            val appRequest = server.takeRequest()
+            val appRequest = takeApiRequest()
             assertEquals("GET", appRequest.method)
             assertEquals("/v1/client/app", appRequest.requestUrl?.encodedPath)
             assertEquals("pk_live_eu_x", appRequest.getHeader("X-Fox-Publishable-Key"))
@@ -335,7 +366,7 @@ class FoxLoginClientTest {
             assertEquals(listOf("free", "pro"), app.userFields.custom.single().options)
 
             fox.signUp(email = "a@b.com", password = "pw", country = "TR", profile = mapOf("username" to "ayse", "age" to 30))
-            val sent = testJson.parseToJsonElement(server.takeRequest().body.readUtf8()) as kotlinx.serialization.json.JsonObject
+            val sent = testJson.parseToJsonElement(takeApiRequest().body.readUtf8()) as kotlinx.serialization.json.JsonObject
             assertEquals("""{"username":"ayse","age":30}""", sent["profile"].toString())
 
             val error =
@@ -350,10 +381,10 @@ class FoxLoginClientTest {
     @Test
     fun `profile - read and update with the access token`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, sessionJson()))
-            server.enqueue(jsonResponse(200, testJson.encodeToString(user.copy(profile = mapOf("username" to JsonPrimitive("a"))))))
-            server.enqueue(
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, sessionJson()))
+            enqueue(jsonResponse(200, testJson.encodeToString(user.copy(profile = mapOf("username" to JsonPrimitive("a"))))))
+            enqueue(
                 jsonResponse(200, testJson.encodeToString(user.copy(name = "Ece", profile = mapOf("username" to JsonPrimitive("ece"))))),
             )
 
@@ -361,7 +392,7 @@ class FoxLoginClientTest {
             val signedOut = assertFailsWith<FoxLoginError> { fox.getProfile() }
             assertEquals("signed_out", signedOut.code)
             assertEquals(401, signedOut.status)
-            assertEquals(0, server.requestCount)
+            assertEquals(0, apiRequestCount())
 
             fox.signIn(email = "a@b.com", password = "pw")
             assertEquals(JsonPrimitive("a"), fox.getProfile().profile?.get("username"))
@@ -370,13 +401,13 @@ class FoxLoginClientTest {
             assertEquals(JsonPrimitive("ece"), fox.currentUser()?.profile?.get("username"))
             assertEquals("Ece", (fox.authState.value as AuthState.SignedIn).user.name)
 
-            server.takeRequest() // locate
-            server.takeRequest() // sign_in
-            val get = server.takeRequest()
+            takeApiRequest() // locate
+            takeApiRequest() // sign_in
+            val get = takeApiRequest()
             assertEquals("GET", get.method)
             assertEquals("/v1/client/profile", get.requestUrl?.encodedPath)
             assertEquals("Bearer at1", get.getHeader("Authorization"))
-            val patch = server.takeRequest()
+            val patch = takeApiRequest()
             assertEquals("PATCH", patch.method)
             assertEquals("/v1/client/profile", patch.requestUrl?.encodedPath)
             assertEquals("Bearer at1", patch.getHeader("Authorization"))
@@ -395,7 +426,7 @@ class FoxLoginClientTest {
                 val req = chain.request()
                 val host = req.url.host
                 val path = req.url.encodedPath
-                hosts.add("$host$path")
+                if (path != DISCOVERY_PATH) hosts.add("$host$path") // the discovery request (404) is not counted
                 val body = req.body?.let { b -> Buffer().also { b.writeTo(it) }.readUtf8() }.orEmpty()
                 val atTr = host.startsWith("tr.")
                 val (code, text) =
@@ -502,10 +533,10 @@ class FoxLoginClientTest {
         runTest {
             val r = parseGoogleRedirect("myapp://auth?fox_code=fx1&fox_region=tr")!!
             assertEquals("tr", r.region)
-            server.enqueue(jsonResponse(200, sessionJson()))
+            enqueue(jsonResponse(200, sessionJson()))
             val fox = newClient()
             fox.exchangeGoogleCode(r.code!!, region = r.region)
-            assertEquals("/v1/client/oauth/token", server.takeRequest().requestUrl?.encodedPath)
+            assertEquals("/v1/client/oauth/token", takeApiRequest().requestUrl?.encodedPath)
         }
 
     @Test
@@ -525,12 +556,12 @@ class FoxLoginClientTest {
     @Test
     fun `2FA required by the application - setup and enable with the mfaToken finish the sign-in`() =
         runTest {
-            server.enqueue(locateResponse())
-            server.enqueue(jsonResponse(200, """{"status":"mfa_setup_required","mfa_token":"mfa_s1"}"""))
-            server.enqueue(jsonResponse(200, """{"secret":"ABC","otpauth_url":"otpauth://totp/x"}"""))
+            enqueue(locateResponse())
+            enqueue(jsonResponse(200, """{"status":"mfa_setup_required","mfa_token":"mfa_s1"}"""))
+            enqueue(jsonResponse(200, """{"secret":"ABC","otpauth_url":"otpauth://totp/x"}"""))
             val session = sessionJson(accessToken = "at9", refreshToken = "rt9")
-            server.enqueue(jsonResponse(200, """{"recovery_codes":[],""" + session.removePrefix("{")))
-            server.enqueue(MockResponse().setResponseCode(204))
+            enqueue(jsonResponse(200, """{"recovery_codes":[],""" + session.removePrefix("{")))
+            enqueue(MockResponse().setResponseCode(204))
 
             val fox = newClient()
             val r = fox.signIn(email = "a@b.com", password = "pw")
@@ -546,16 +577,16 @@ class FoxLoginClientTest {
             // Signed in: the same calls use the access token.
             fox.disableTotp(code = "654321")
 
-            server.takeRequest() // locate
-            server.takeRequest() // sign_in
-            val setup = server.takeRequest()
+            takeApiRequest() // locate
+            takeApiRequest() // sign_in
+            val setup = takeApiRequest()
             assertEquals("/v1/client/mfa/totp/setup", setup.requestUrl?.encodedPath)
             assertEquals("""{"mfa_token":"mfa_s1"}""", setup.body.readUtf8())
             assertNull(setup.getHeader("Authorization"))
-            val enable = server.takeRequest()
+            val enable = takeApiRequest()
             assertEquals("/v1/client/mfa/totp/enable", enable.requestUrl?.encodedPath)
             assertEquals("""{"code":"123456","mfa_token":"mfa_s1"}""", enable.body.readUtf8())
-            val disable = server.takeRequest()
+            val disable = takeApiRequest()
             assertEquals("/v1/client/mfa/totp/disable", disable.requestUrl?.encodedPath)
             assertEquals("Bearer at9", disable.getHeader("Authorization"))
             assertEquals("pk_live_eu_x", disable.getHeader("X-Fox-Publishable-Key"))
@@ -568,7 +599,7 @@ class FoxLoginClientTest {
             val fox = newClient()
             assertEquals("signed_out", assertFailsWith<FoxLoginError> { fox.setupTotp() }.code)
             assertEquals("signed_out", assertFailsWith<FoxLoginError> { fox.disableTotp(code = "1") }.code)
-            assertEquals(0, server.requestCount)
+            assertEquals(0, apiRequestCount())
         }
 
     @Test
@@ -590,9 +621,9 @@ class FoxLoginClientTest {
                     fox.completeGoogleSignUp(ticket = "fxc_2", profile = mapOf("username" to "ada", "phone" to "0532"))
                 }
             assertEquals("invalid_field", bad.code)
-            assertEquals(0, server.requestCount, "nothing is sent for an invalid phone")
+            assertEquals(0, apiRequestCount(), "nothing is sent for an invalid phone")
 
-            server.enqueue(
+            enqueue(
                 jsonResponse(
                     200,
                     testJson.encodeToString(
@@ -610,7 +641,7 @@ class FoxLoginClientTest {
             assertEquals("ada", ((s as SignInResult.SignedIn).user.profile?.get("username") as JsonPrimitive).content)
             assertEquals(
                 """{"ticket":"fxc_2","profile":{"username":"ada","phone":"+905321112233"}}""",
-                server.takeRequest().body.readUtf8(),
+                takeApiRequest().body.readUtf8(),
             )
             assertEquals("at5", fox.getToken())
         }
@@ -618,10 +649,10 @@ class FoxLoginClientTest {
     @Test
     fun `checkIp reads the IP country decision`() =
         runTest {
-            server.enqueue(jsonResponse(200, """{"country":"US","sign_up_allowed":false,"sign_in_allowed":true,"ip_check":true}"""))
+            enqueue(jsonResponse(200, """{"country":"US","sign_up_allowed":false,"sign_in_allowed":true,"ip_check":true}"""))
             val fox = newClient()
             assertEquals(IpCheck(country = "US", signUpAllowed = false, signInAllowed = true, ipCheck = true), fox.checkIp())
-            val req = server.takeRequest()
+            val req = takeApiRequest()
             assertEquals("GET", req.method)
             assertEquals("/v1/client/ip", req.requestUrl?.encodedPath)
             assertEquals("pk_live_eu_x", req.getHeader("X-Fox-Publishable-Key"))
@@ -638,7 +669,7 @@ class FoxLoginClientTest {
                         val req = chain.request()
                         val path = req.url.encodedPath
                         val body = req.body?.let { b -> Buffer().also { b.writeTo(it) }.readUtf8() }.orEmpty()
-                        calls.add("${req.url.host}$path" to body)
+                        if (path != DISCOVERY_PATH) calls.add("${req.url.host}$path" to body) // discovery (404) not counted
                         val (code, text) =
                             when (path) {
                                 "/v1/client/app" -> 200 to """{"id":"app_1"}"""
