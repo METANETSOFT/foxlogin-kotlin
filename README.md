@@ -15,11 +15,11 @@ repositories {
     maven("https://jitpack.io")
 }
 dependencies {
-    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.10.0-beta.1")
+    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.11.0-beta.1")
 }
 ```
 
-`0.10.0-beta.1` is a pre-release (SDK contract 0.10); the last stable release is `0.9.0`. The
+`0.11.0-beta.1` is a pre-release (SDK contract 0.11); the last stable release is `0.9.0`. The
 Maven Central coordinates below apply once the package is published there.
 
 ### Maven
@@ -28,7 +28,7 @@ Maven Central coordinates below apply once the package is published there.
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.10.0-beta.1</version>
+  <version>0.11.0-beta.1</version>
 </dependency>
 ```
 
@@ -36,7 +36,7 @@ Maven Central coordinates below apply once the package is published there.
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.10.0-beta.1")
+    implementation("app.foxlogin:foxlogin-kotlin:0.11.0-beta.1")
 }
 ```
 
@@ -462,8 +462,9 @@ try {
 The entry region is parsed from the publishable key: `pk_live_eu_...` starts at
 `https://eu.auth.foxlogin.app`, `pk_live_tr_...` at `https://tr.auth.foxlogin.app`. From there
 each call goes to the user's region (see "Where users are stored"); you never pass a region
-yourself. Override the hosts for tests or self-hosting with `baseUrl` (the entry host) and
-`regionHosts`:
+yourself. The hosts come from the discovery document (see "Hosts and paths"). Override them
+for tests or self-hosting with `baseUrl` (the entry host) and `regionHosts`; overrides win over
+the document and their hosts are trusted:
 
 ```kotlin
 val fox = FoxLoginClient(
@@ -473,10 +474,58 @@ val fox = FoxLoginClient(
 )
 ```
 
+## Hosts and paths (discovery)
+
+No server address or path is fixed in the SDK. On first use the client reads the deployment's
+discovery document, `GET /.well-known/foxlogin-configuration` on the entry host, which lists
+every region host and every operation (method, path, which server). Every typed method sends
+its operation where the document says, so a region or path Fox Login adds after this release
+is used without updating the package.
+
+- The document is kept in memory and in your `SessionStorage` (key
+  `foxlogin:discovery:<url>`), used for its `max-age` (300 s), then served while it is
+  revalidated in the background with `If-None-Match` (a `304` keeps the copy).
+- When it cannot be fetched (network, `5xx`, a body that is not a document) the last good copy
+  is used, and without one the built-in hosts and paths of this release. Sign-in never fails
+  because of discovery. After a failed fetch it is not asked again for 30 seconds.
+- Every host in the document must be `https` under `foxlogin.app`; otherwise the whole
+  document is refused and the previous copy kept, so a tampered document cannot send tokens
+  elsewhere. Widen this only explicitly: `allowedHosts = listOf("auth.example.com")` (and names
+  under it), `listOf("http://localhost")` for a local server (`http` is accepted only for
+  `localhost` and `127.0.0.1`), or the hosts you pass as `baseUrl`, `discoveryUrl` or
+  `regionHosts`.
+- A region the document gives a status other than `active` gets no new sign-ups; sessions of
+  that region keep working there.
+
+```kotlin
+val fox = FoxLoginClient(
+    publishableKey = "pk_live_eu_...",
+    discoveryUrl = "https://eu.auth.foxlogin.app", // optional: where to read the document
+    allowedHosts = listOf("http://localhost"),      // optional: hosts trusted besides foxlogin.app
+)
+
+// Any end-user operation of the document, also one newer than this package:
+val sessions = fox.request("client.sessions.list")
+fox.request("client.sessions.revoke", params = mapOf("session_id" to "ses_…"))
+fox.request("client.password.change", body = mapOf("current_password" to "old", "new_password" to "new"))
+
+// The URL of a page the browser opens (hosted pages, provider sign-in):
+val url = fox.operationUrl("hosted.sign_in", query = mapOf("publishable_key" to "pk_live_eu_..."))
+
+fox.discoveryDocument() // the copy in use, or null while the built-ins are used
+fox.refreshDiscovery()  // fetch now
+```
+
+`request` uses the same headers, token and errors as the typed methods: signed in, the account's
+region with the access token; signed out, the entry host with the publishable key. It returns
+the decoded JSON (`null` for an empty answer) and throws `FoxLoginError` with code
+`unknown_operation` (a name nobody knows), `invalid_request` (a missing path parameter) or
+`operation_not_callable` (a hosted page, a Management API or a provider callback operation).
+
 ## SDK contract
 
 This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at
-version 0.10. Token verification and the management API are server-side and live in the server
+version 0.11. Token verification and the management API are server-side and live in the server
 SDKs.
 
 ## License

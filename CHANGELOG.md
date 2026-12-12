@@ -2,6 +2,28 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## 0.11.0-beta.1 — 2026-12-11
+
+Pre-release for SDK contract 0.11 (client parts): hosts and paths come from the discovery
+document.
+
+- The client reads `GET /.well-known/foxlogin-configuration` from the entry host on first use
+  (new option `discoveryUrl`) and sends every typed method's operation to the method, path and
+  region host the document names. A region or path added after this release is used without
+  an update; the region rule (calls after sign-in go to the account's region) reads that host
+  from the document.
+- Cache: in memory and in the `SessionStorage` (`foxlogin:discovery:<url>`), fresh for
+  `max-age`, then revalidated in the background with `If-None-Match` (`304` keeps the copy).
+  Fallback: last good copy, then the built-in hosts and paths; a failed fetch is retried after
+  30 seconds. Discovery never makes a sign-in fail.
+- Host check: every host of the document must be `https` under `foxlogin.app`, else the
+  document is refused. New option `allowedHosts` widens it (`http` only for `localhost` and
+  `127.0.0.1`); the hosts of `baseUrl`, `discoveryUrl` and `regionHosts` are trusted.
+- New `request(operation, params, query, body)` for any end-user operation by name,
+  `operationUrl(operation, params, query)` for pages the browser opens,
+  `discoveryDocument()`, `refreshDiscovery()`, and the `DiscoveryDocument` types.
+- A region the document marks other than `active` gets no new sign-ups (the entry host is used).
+
 ## 0.10.0-beta.1 — 2026-12-10
 
 Pre-release for SDK contract 0.10 (client parts; see `SDK-SPEC.md`).

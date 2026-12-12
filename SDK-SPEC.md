@@ -3,18 +3,80 @@
 Every official SDK implements the parts of this contract that fit its platform. Names follow the
 language's conventions (camelCase, snake_case, PascalCase) but keep these meanings.
 
-## Hosts
+## Hosts and paths: the discovery document (SDK contract 0.11)
 
-| Purpose | URL |
+An SDK does not hard-code where an operation lives. It reads the deployment's discovery
+document, `GET /.well-known/foxlogin-configuration` (format and server side:
+`docs/discovery.md`), and sends every call where the document says. A customer who never
+updates the package still reaches regions and paths that were added or moved after it was
+released.
+
+**Bootstrap.** One built-in URL, `https://api.foxlogin.app` (option `baseUrl` / `discoveryUrl`
+overrides it). Client SDKs may also ask the host of the publishable key's region
+(`https://<region>.auth.foxlogin.app/.well-known/foxlogin-configuration`): every host serves the
+same document.
+
+**Cache.** Fetch on first use, not at import. Keep the document in memory, and on disk or in
+storage where the SDK already persists something. Use it for `max-age` of `Cache-Control`
+(300 s); after that serve calls from the copy you have and refresh in the background with
+`If-None-Match: <ETag>` (`304` keeps the copy). Browser SDKs do not set `If-None-Match`
+themselves (it would make the request need a CORS preflight); they fetch with the browser's
+HTTP cache (`cache: "no-cache"`), which revalidates with the `ETag` on its own.
+
+**Fallback.** A failed fetch (network, `5xx`, a body that is not a document of a `version` the
+SDK knows, a document that fails the host check below) never fails the caller's request: use
+the last good copy, and without one the built-in defaults (today's values):
+
+| Purpose | Built-in default |
 |---|---|
-| Management API (your backend, secret key or organization API key) | `https://api.foxlogin.app/v1` |
-| End-user endpoints (SDK in browser/app, publishable key) | `https://<region>.auth.foxlogin.app` |
-| Public keys for token verification | `https://api.foxlogin.app/.well-known/jwks.json` (also on each region host) |
+| Management API (`management`) | `https://api.foxlogin.app`, paths under `/v1` |
+| Region of a publishable key `pk_live_<region>_…` (`region`, `hosted`) | `https://<region>.auth.foxlogin.app` |
+| Key sets (`jwks_uris`) | `https://api.foxlogin.app/.well-known/jwks.json` |
+| Issuer | `https://api.foxlogin.app` |
+
+plus the SDK's own table of the operations it wraps (name → method, path, kind of server), the
+same table the document lists for them today. Unknown fields of the document are ignored.
+
+**Resolving a call.** Every method names its operation (`client.sign_up`, `users.get`; the
+`operationId` in `api/openapi.yaml`). The SDK looks the name up in `operations` and sends
+`method` to `path` (placeholders filled in and URL-encoded) on the host of `server`:
+
+| `server` | Host |
+|---|---|
+| `management` | `management_api` |
+| `region` | the host of the signed-in user's region (`regions[<rgn of the token>].host`); before sign-in the region of the publishable key, or the one `409 wrong_region` / `client.locate` named |
+| `hosted` | the same region host, opened in the browser (not fetched) |
+| `callback` | not called by SDKs: providers send the browser there |
 
 **Region from the publishable key.** A publishable key looks like `pk_live_<region>_<random>`
-(`pk_live_eu_…`, `pk_live_tr_…`). The SDK takes the region from the key and builds the host
-`https://<region>.auth.foxlogin.app`. The developer never passes a region. A `baseUrl` option
-overrides the host (tests, self-hosting).
+(`pk_live_eu_…`, `pk_live_tr_…`). The SDK takes the region from the key and looks its host up
+in `regions` (built-in: `https://<region>.auth.foxlogin.app`). The developer never passes a
+region.
+
+An operation missing from the document uses the built-in table. A region whose `status` the SDK
+does not know (only `active` exists today) gets no new sign-ins; tokens of that region are still
+verified and refreshed there.
+
+**Host check.** Before using a document, the SDK checks every host in it (`management_api`,
+each `regions[*].host`, each `jwks_uri`): `https` and the host `foxlogin.app` or a name under
+it. A document that fails is not used (last good copy, then built-ins), so a tampered document
+cannot send tokens or keys to another server. The developer can widen this only explicitly:
+an allow-list option (`allowedHosts`) or a custom `baseUrl`, whose own host is then trusted
+too (tests, self-hosting, `http://localhost`).
+
+**Escape hatch.** `client.request(operation, {params, query, body})` (Management client:
+`management.request(…)`) sends any operation of the document by name, with the same headers,
+authentication, error type and retries as the typed methods. Operations newer than the package
+work without an update.
+
+**Token verification** uses the document too: the key sets are `jwks_uris` (a region added
+later is found on the next refresh of the document), the issuer is `issuer`. Options
+`jwksUrl` and `issuer` still override both.
+
+**Tests (every SDK).** With a mocked document: a region that is only in the document is used;
+a path moved in the document is used; with discovery down the cached copy is used, and without
+one the built-ins; a document naming a host outside `foxlogin.app` is rejected; `request()`
+reaches an operation the SDK has no method for.
 
 ## 1. Client part (browser, mobile, desktop) — publishable key
 
@@ -40,26 +102,63 @@ Session = `{"user": User, "session_id", "access_token", "refresh_token", "token_
 TokenPair = the same without `user`.
 User = `{"id", "region", "email", "email_verified", "name", "country", "status", "labels", "created_at", "last_sign_in_at"}`.
 
-**Labels.** `labels` is always a JSON object. Each key is 1 to 64 letters, digits, `_`, `-` or
-`.`; an object has at most 50 keys. Each value is **a string or a list of strings**: a string of
-at most 256 characters, or a list of at most 50 such strings (the list may be empty). No other
-value shape exists. Which of the two a key has follows the application's label group for that
-key (`selection: single` → a string, `multiple` → a list); a key without a group may be either.
-This is the same wherever labels appear: `User.labels` (client and Management API), the
-`labels` of an invitation (`lookupInvitation` and the Management API), the `labels` claim of a
-session token, and the `labels` sent when creating or updating a user or creating
-invitations. An SDK with typed models MUST decode both shapes and MUST be able to send both; it
-MUST NOT model labels as a string→string map.
 
+**Disposable e-mail addresses.** When the application blocks them (`block_disposable_email`,
+off by default), `signUp` answers `400 disposable_email` (`details.field: "email"`) for an
+address at a temporary e-mail service; SDKs surface the code unchanged.
+
+**Session length.** An application sets how long sessions last (`session` of the application:
+`lifetime_minutes`, 30 days unless changed, and an optional `idle_timeout_minutes`). `refresh()`
+answers `401 invalid_refresh_token` once the session ran out by the rules in force at that
+moment, and the SDK reports signed out as for any refused refresh. With an idle timeout the
+time runs from the end of the last access token, so an SDK that refreshes when its token runs
+out keeps the session; one that stops refreshing (a closed tab) loses it after the idle time.
+`expires_at` of an OwnSession is the earlier of the two ends.
+
+**Automatic lock of password sign-in.** `signIn` answers `429 password_locked` (with
+`Retry-After`) after too many wrong passwords for the e-mail address (the application's
+`lockout`: 5 within 15 minutes, for 15 minutes, unless changed). The answer is the same for
+the right and a wrong password. SDKs surface it as the error code `password_locked`, not as
+`rate_limited`; `signInWithCode`, the other sign-in methods and password reset keep working,
+and a completed `confirmPasswordReset` ends the lock.
 
 **Two-factor authentication (since SDK contract 0.3).** `signIn`, `verifySignUp`,
-`signInWithCode` and `confirmPasswordReset` can answer `200 {"status":"mfa_required","mfa_token"}`
-instead of a Session when the user has TOTP on. Nothing is stored; the SDK returns the token and
+`signInWithCode` and `confirmPasswordReset` can answer `200 {"status":"mfa_required","mfa_token","factors"}`
+instead of a Session when the user has a second factor (`factors`: `totp`, `sms`, `passkey`; an
+SMS code is sent with `POST /v1/client/sign_in/mfa/sms {"mfa_token"}`). Nothing is stored; the SDK returns the token and
 the app asks for a code, then `verifyMfa({mfaToken, code})` → `POST /v1/client/sign_in/mfa
-{"mfa_token","code"}` → Session (code = 6-digit TOTP or a recovery code; the challenge lives 5
+{"mfa_token","code"}` → Session (code = 6-digit TOTP or a recovery code, or with `"factor":"sms"`
+the SMS code; the challenge lives 5
 minutes and allows 5 attempts). Signed-in users manage TOTP with Bearer access token:
 `POST /v1/client/mfa/totp/setup` → `{secret, otpauth_url}`, `POST /v1/client/mfa/totp/enable
 {code}` → `{recovery_codes}`, `POST /v1/client/mfa/totp/disable {code}` → 204.
+
+**The signed-in user's own account (SDK contract 0.10).** All with the access token as
+Bearer, at the host of the user's region.
+
+| Method | HTTP | Body | Success |
+|---|---|---|---|
+| `getProfile()` | `GET /v1/client/profile` | — | `200` User plus `has_password` and `two_factor` |
+| `changePassword({currentPassword?, newPassword})` | `POST /v1/client/password` | `{"current_password"?, "new_password"}` | `200 {"status":"password_changed","sessions_revoked": n}`; the user's other sessions end, this one stays |
+| `listSessions()` | `GET /v1/client/sessions` | — | `200 {"data": [OwnSession]}`, newest first |
+| `revokeSession({id})` | `DELETE /v1/client/sessions/{id}` | — | `204`; `404` when it is not an open session of the user |
+| `revokeOtherSessions()` | `POST /v1/client/sessions/revoke_others` | — | `200 {"revoked": n}`; the calling session stays |
+
+OwnSession = `{"id", "current", "method", "ip", "user_agent", "created_at", "last_active_at", "expires_at"}`.
+`two_factor` = `{"enabled", "factors": ["totp"|"sms"|"passkey"], "totp", "sms", "passkeys": n, "required", "passed"}`:
+what the account has, whether the application requires two-factor authentication, and whether
+this session passed a second step.
+
+- `changePassword`: an account with a password sends the current one (`400
+  current_password_required`, `401 invalid_credentials`). An account without one
+  (`has_password: false`) leaves it out and needs a session that proved the user in the last
+  10 minutes (`403 reauthentication_required`, `details.second_factor`): sign in again or
+  `stepUp` first. `400 weak_password` for a new password shorter than the application's minimum (`password.min_length` of `GET /v1/client/app`, 10 by default) or longer than 256 characters; `details.min_length` and `details.max_length` name both. `400 password_leaked` for a new password that is in a known data breach (the application's leaked-password check, on by default); `signUp` and `confirmPasswordReset` refuse a password the same two ways. Wrong
+  current passwords count like failed step-ups: the fifth within 24 hours ends the session
+  (`401 invalid_token` afterwards; the SDK reports signed out).
+- When `revokeSession` names the calling session, the SDK clears its stored session and
+  reports signed out.
+- Revoking needs no re-authentication.
 
 Rules:
 - Store the refresh token in the platform's secure storage (Keychain, Android Keystore /
@@ -72,47 +171,53 @@ Rules:
   sign-out.
 - `country` is an ISO 3166-1 alpha-2 code and is required at sign-up.
 
-## 2. Server part (backend) — API key and token verification
+## 2. Server part (backend) — secret key, organization API key and token verification
 
 ### verifyToken(token, options) → claims
 
-- Fetch the JWKS from `https://api.foxlogin.app/.well-known/jwks.json` (option `jwksUrl`),
-  cache it (default 1 hour), refetch once on an unknown `kid`.
-- Algorithms **EdDSA (Ed25519)** and, since contract 0.10, **ML-DSA-44** (FIPS 204, JOSE per
-  RFC 9964; JWK `kty: "AKP"`, public key in `pub`, 1,312 bytes; signature 2,420 bytes over
-  `base64url(header).base64url(payload)`, pure ML-DSA with an empty context). Reject anything
-  else (`alg: none`, HS256, RS256…).
-- **Pick the key by the token's `kid`**, then refuse the token unless its `alg` equals the
-  algorithm of that key and the key has that algorithm's shape (`OKP`/`Ed25519`/`x`, or
-  `AKP`/`ML-DSA-44`/`pub`). A token never chooses the algorithm it is checked with. A token
-  without `kid` is refused.
-- An SDK whose language has no maintained ML-DSA implementation (or whose runtime lacks it)
-  **fails closed**: an ML-DSA-44 token is `invalid_token` with a message that says ML-DSA-44 is
-  not available. It never skips the signature check. ML-DSA is never hand-written in an SDK.
-- Check `iss == "https://api.foxlogin.app"`, `exp` (with 60 s leeway), optional
-  `applicationId` must equal claim `app`.
-- Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object; each value a string or a list of strings, see **Labels**), `iat`, `exp`.
-  Since contract 0.10 also, all optional: `amr` (array of `pwd`, `otp`, `sms`, `google`,
-  `passkey`, `totp`, `recovery`, `mfa`), `auth_time` (Unix seconds; moved by a step-up, kept by a
-  refresh), `mfa` (bool, missing = false), `mfa_time`, and `email` + `email_verified` when the
-  application turns `token.email_claims` on. Verifiers accept tokens without them.
+- Fetch the key sets of the discovery document's `jwks_uris` (built-in default
+  `https://api.foxlogin.app/.well-known/jwks.json`; option `jwksUrl` overrides), cache them
+  (default 1 hour), refetch once on an unknown `kid`, after refreshing the document.
+- Algorithm **EdDSA (Ed25519) only**; reject anything else (`alg: none`, HS256, RS256…).
+  The JWKS may also hold `AKP` keys (`alg: ML-DSA-44`, preview, see `docs/post-quantum.md`):
+  ignore them. An application that turns on `token_alg: ML-DSA-44` gets tokens this contract
+  rejects; SDK support for them is not specified yet.
+- Check `iss` equals the issuer of the deployment: the document's `issuer`, `https://api.foxlogin.app` by default
+  (option `issuer`; a deployment under another name sets `FOX_ISSUER` on its servers and the
+  SDK option to the same value), `exp` (with 60 s leeway), optional `applicationId` must equal
+  claim `app`.
+- Reject a token whose header has `crit` (no critical header parameter is understood), or a
+  `typ` other than `JWT`.
+- The algorithm is pinned by the verifier, never read from the token alone: a verifier that
+  later supports `ML-DSA-44` takes the accepted algorithm(s) as an option (`algorithms`,
+  default `["EdDSA"]`) and refuses a token of any other, also when the JWKS holds a matching
+  key. While an application changes `token_alg` the tenant lists both for the roll-out, then
+  only the new one. Fox Login's own servers accept the old algorithm for 780 seconds after the
+  change.
+- Claims: `iss`, `sub` (user id), `rgn` (`EU`/`TR`), `app`, `sid`, `labels` (object), `iat`, `exp`.
+  Since the auth-facts slice also: `amr` (array: `pwd`, `otp`, `sms`, `google`, `totp`,
+  `recovery`, `mfa`), `auth_time` (Unix seconds; moved by `POST /v1/client/step_up`, kept by
+  a refresh), `mfa` (bool, missing = false), `mfa_time`; and `email` + `email_verified` only
+  when the application turns `token.email_claims` on. Verifiers must accept tokens without them.
+  A sign-in with a passkey is multi-factor (user verification is required): `amr` is
+  `[passkey, mfa]`, `mfa` is true and `mfa_time` equals `auth_time`. A password sign-in of an
+  account that has a passkey, TOTP or SMS factor answers `mfa_required` first.
 
 ### Management client — `Authorization: Bearer sk_live_…` or `fk_live_…`
 
-Pass a secret key (`sk_live_…`) for one application, or an organization API key (`fk_live_…`)
-for all applications.
+Pass a secret key (sk_live_…) for one application, or an organization API key (fk_live_…) for all
+applications. The client accepts both prefixes and sends the key unchanged as a Bearer token; it
+rejects any other value (for example a publishable key `pk_live_…`) before making a request. The
+Management API has one host, so the client does not read a region from a secret key.
 
 | Key | Format | Reaches |
 |---|---|---|
-| Secret key | `sk_live_<region>_<random>` | the Management API for its own application only, limited by the key's role (`admin`, `editor`, `viewer`); several per application; env var `FOXLOGIN_SECRET_KEY` |
-| Organization API key | `fk_live_<random>` | every application of the organization, including `applications.create`, limited by its scopes |
+| Secret key | `sk_live_<region>_<random>`, server env var `FOXLOGIN_SECRET_KEY` | its own application only; scopes from its role (`admin`, `editor`, `viewer`) |
+| Organization API key | `fk_live_<random>` | every application of the organization, and `applications.create` |
 
-The admin client takes either key through its existing API key option (an idiomatic `secretKey`
-alias is allowed) and sends it unchanged as `Authorization: Bearer <key>`. A key that starts with
-neither `sk_` nor `fk_` fails before any request with `invalid_api_key`, message "Use a secret
-key (sk_live_…) or an organization API key (fk_live_…)." The SDK does not check roles or the
-application; the API answers `403 secret_key_not_allowed` (for example `applications.create`
-with a secret key), `403 missing_scope`, or `404 not_found` for another application.
+With a secret key, another application's id answers `404 not_found`, `applications.list()` returns
+only the key's application, and `applications.create` answers `403 secret_key_not_allowed`. The
+SDK passes these errors through as `FoxLoginError`; it does not check them itself.
 
 | Method | HTTP |
 |---|---|
@@ -122,58 +227,10 @@ with a secret key), `403 missing_scope`, or `404 not_found` for another applicat
 | `users.create(appId, {email, country, name?, labels?, password?, emailVerified?})` | `POST /v1/applications/{appId}/users` → 201, `409 email_exists` (`details.user_id`) |
 | `users.get(appId, userId)` | `GET /v1/applications/{appId}/users/{userId}` |
 
-Errors → the same `FoxLoginError`. `503` responses carry `Retry-After`. With a secret key,
-`applications.list()` returns only its own application.
-
-## Since SDK contract 0.10
-
-All additions; nothing above changes its meaning. Names are the JavaScript ones.
-
-### Client
-
-| Method | HTTP | Notes |
-|---|---|---|
-| `startSignUp({email, country})` | `POST /v1/client/sign_up/start` | `202 verification_sent`; host of the country's region, follows one `409 wrong_region` |
-| `checkSignUpCode({email, code})` | `POST /v1/client/sign_up/code` | `200 {"status":"code_valid"}`; the host that sent the code |
-| `completeSignUp({email, code, password, name?, profile?})` | `POST /v1/client/sign_up/complete` | Session |
-| `startPasswordReset({email, redirectUrl?})` | `POST /v1/client/password_reset` | body `redirect_url`; `code_sent` or `link_sent` |
-| `checkPasswordResetLink({token})` | `POST /v1/client/password_reset/link/check` | host of the region in the token (`prt_tr_…`); `{"status":"valid"}` |
-| `confirmPasswordResetLink({token, password})` | `POST /v1/client/password_reset/link/confirm` | sign-in result |
-| `stepUp({password} or {code})` | `POST /v1/client/step_up` (Bearer) | returns `auth_time`, `amr`, `mfa`; the SDK replaces the stored access token and its expiry, keeps the refresh token |
-| `lookupInvitation({token})` | `POST /v1/client/invitations/lookup` | host of the region in the token (`fit_tr_…`), follows one `wrong_region` |
-| `acceptInvitation({token, password?, name?, profile?})` | `POST /v1/client/invitations/accept` | sign-in result |
-| `oauthSignInUrl({provider, redirectUri, state?, country?})` | `GET /v1/oauth/{provider}/start` | `google`, `microsoft`, `github`, `apple`; the return is handled like Google's |
-| `sendMagicLink({email, redirectUri})` | `POST /v1/client/sign_in/magic_link` | body `redirect_uri`; `202 link_sent` |
-| `signInWithMagicLink({token, region?})` | `POST /v1/client/sign_in/magic_link/verify` | `fox_magic` and `fox_region` of the link; no state check (the link may open elsewhere) |
-| `sendMfaSmsCode({mfaToken})` | `POST /v1/client/sign_in/mfa/sms` | then `verifyMfa({mfaToken, code, factor: "sms"})` (`factor` is sent only when given) |
-| `setupSmsMfa({phone, mfaToken?})`, `enableSmsMfa({code, mfaToken?})` | `POST /v1/client/mfa/sms/setup`, `…/enable` | Bearer, or `mfa_token` in the body during `mfa_setup_required`; enable with `mfa_token` also returns the session |
-| `sendSmsMfaCode()`, `removeSmsMfa({code})` | `POST /v1/client/mfa/sms/send`, `…/remove` | Bearer |
-| `startPasskeyRegistration()`, `finishPasskeyRegistration({passkeyToken, credential, name?})` | `POST /v1/client/passkeys/register/start`, `…/finish` | Bearer; `{passkey_token, options, expires_in}` then the Passkey |
-| `listPasskeys()`, `renamePasskey({id, name})`, `deletePasskey({id})` | `GET /v1/client/passkeys`, `PATCH`/`DELETE /v1/client/passkeys/{id}` | Bearer |
-| `startPasskeySignIn()`, `finishPasskeySignIn({passkeyToken, credential})` | `POST /v1/client/sign_in/passkey`, `…/verify` | no email; entry host; Session |
-| `startPasskeyMfa({mfaToken})`, `finishPasskeyMfa({mfaToken, passkeyToken, credential})` | `POST /v1/client/sign_in/mfa/passkey`, `…/verify` | when `factors` has `passkey` |
-| `hostedSignInUrl({redirectUri, state, codeChallenge, locale?, page?})` | `GET /hosted/sign-in` (`sign-up`, `reset-password`) | `code_challenge_method=S256`; `createPkce()` makes the verifier (43-128 unreserved characters) and its challenge |
-| `exchangeHostedCode({code, codeVerifier, redirectUri, region?})` | `POST /v1/client/hosted/token` on the host of `fox_region` | body `code`, `code_verifier`, `redirect_uri`; the SDK compares `state` first where it keeps it |
-| `hostedSignOutUrl({redirectUri, state?, locale?})` | `GET /hosted/sign-out` on the session's region host | `session_id` of the current session |
-
-`mfa_required` and `mfa_setup_required` may carry `factors` (`totp`, `sms`, `passkey`). SDKs for
-platforms with a WebAuthn API may add helpers that run the prompt (`registerPasskey`,
-`signInWithPasskey`, `verifyMfaWithPasskey`); the others expose only the start/finish pairs and the
-application passes the platform's credential JSON through.
-
-### Management client
-
-| Method | HTTP |
-|---|---|
-| `users.batch(appId, ids)` | `POST /v1/applications/{appId}/users/batch` → `{data, not_found, regions_unavailable, partial}` |
-| `users.listPasskeys(appId, userId)`, `users.deletePasskey(appId, userId, passkeyId)` | `GET …/users/{userId}/passkeys`, `DELETE …/passkeys/{passkeyId}` |
-| `invitations.create(appId, input)`, `.bulk`, `.list`, `.get`, `.revoke`, `.resend` | `POST`/`GET …/invitations`, `POST …/invitations/bulk`, `GET …/invitations/{id}`, `POST …/{id}/revoke`, `POST …/{id}/resend` |
-| `providers.list(appId)`, `.get(appId, provider)`, `.update(appId, provider, input)` | `GET …/providers`, `GET`/`PUT …/providers/{provider}` |
-
-### Server helper
-
-`requireFreshAuth(claims, {maxAge?, mfa?, mfaMaxAge?})` raises `step_up_required` (status 403,
-`details.factor` `password` or `mfa`) unless `auth_time` / `mfa` / `mfa_time` are recent enough.
+Errors → the same `FoxLoginError`. `503` responses carry `Retry-After`. The methods are the
+operations `applications.create`, `applications.list`, `applications.get`, `users.create` and
+`users.get` of the discovery document; every other operation is reached with
+`management.request(operation, …)`.
 
 ## Packaging
 
