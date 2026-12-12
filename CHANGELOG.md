@@ -2,6 +2,20 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## Unreleased
+
+- New server-side `TokenVerifier` (SDK contract 0.10, section 2) for JVM backends: verifies Fox
+  Login session tokens signed with **EdDSA** (Ed25519) or **ML-DSA-44** (FIPS 204, RFC 9964;
+  JWK `kty: "AKP"`, `alg: "ML-DSA-44"`, `pub`). The key picked by the token's `kid` decides the
+  algorithm; `none`, `HS256`, `RS256` and every other `alg` is refused. Checks `iss`, `exp`/`nbf`
+  (60 s leeway), `sub` and optionally the application (`wrong_application`). Key sets are cached
+  for an hour; an unknown `kid` refetches at most every 30 seconds. Also `VerificationKey`,
+  `VerifyOptions` (with an optional pinned `algorithm`), `SessionClaims`,
+  `TokenVerifier.parseJwksKeys` and `TokenVerifier.requireFreshAuth` (`step_up_required`).
+- New dependency `org.bouncycastle:bcprov-jdk18on` 1.87 (as in the Java SDK) for both signature
+  checks: the JDK has ML-DSA only from Java 24 and Android has none. Tested with the RFC 9964
+  ML-DSA-44 example the other SDKs use (`src/test/resources/fixtures/rfc9964-ml-dsa-44.json`).
+
 ## 0.11.0-beta.1 — 2026-12-11
 
 Pre-release for SDK contract 0.11 (client parts): hosts and paths come from the discovery

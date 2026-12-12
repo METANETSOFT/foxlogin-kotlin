@@ -1,9 +1,9 @@
 # Fox Login Kotlin SDK
 
 Official **Kotlin client SDK** for [Fox Login](https://foxlogin.app) — end-user sign-up, sign-in
-and session management for Android and JVM apps. This package is the client part only; for
-server-side token verification and the management API use one of the Fox Login server SDKs
-(e.g. Java, Python, Go, ...).
+and session management for Android and JVM apps. It also verifies Fox Login session tokens on a
+JVM backend (`TokenVerifier`, see [Server-side token verification](#server-side-token-verification));
+for the management API use one of the Fox Login server SDKs (e.g. Java, Python, Go, ...).
 
 ## Install
 
@@ -522,11 +522,47 @@ the decoded JSON (`null` for an empty answer) and throws `FoxLoginError` with co
 `unknown_operation` (a name nobody knows), `invalid_request` (a missing path parameter) or
 `operation_not_callable` (a hosted page, a Management API or a provider callback operation).
 
+## Server-side token verification
+
+On your backend (Ktor, Spring, ...), check the access token the app sends before trusting it:
+
+```kotlin
+val verifier = TokenVerifier() // one per process: it caches the key set
+
+suspend fun currentUser(authorization: String?): SessionClaims {
+    val token = authorization?.removePrefix("Bearer ") ?: throw FoxLoginError(401, "invalid_token", "No token.")
+    val claims = verifier.verify(token, VerifyOptions(applicationId = "app_123"))
+    // claims.sub is the user id; claims.rgn, claims.labels, claims.amr, claims.mfa, ...
+    return claims
+}
+
+// Before a sensitive action: a sign-in within 5 minutes, with a second factor.
+TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throws step_up_required (403)
+```
+
+- Keys come from `https://api.foxlogin.app/.well-known/jwks.json` (option `jwksUrls`), cached for
+  an hour; a token naming an unknown `kid` fetches the set again, at most every 30 seconds.
+  `VerifyOptions(keys = mapOf(kid to VerificationKey.ed25519(raw)))` uses fixed keys instead.
+- Algorithms: **EdDSA** (Ed25519) and **ML-DSA-44** (FIPS 204, RFC 9964: JWK `kty: "AKP"`,
+  `alg: "ML-DSA-44"`, key in `pub`; pure ML-DSA with an empty context over
+  `base64url(header).base64url(payload)`). The key named by the token's `kid` decides the
+  algorithm: a token whose `alg` differs from its key's is refused, and so is every other `alg`
+  (`none`, `HS256`, `RS256`, ...). `VerifyOptions(algorithm = "ML-DSA-44")` also refuses tokens
+  of the other algorithm for an application that signs with ML-DSA-44 only.
+- Both signatures are checked with BouncyCastle (`org.bouncycastle:bcprov-jdk18on`, the same
+  library and version as the Java SDK); it works on every Android version, also those without a
+  platform Ed25519. No signature check is ever skipped.
+- Then `iss` (`https://api.foxlogin.app`), `exp` and `nbf` (60 s leeway), `sub` and, when given,
+  `applicationId` (`wrong_application`). Failures throw `FoxLoginError` with status 401 and code
+  `invalid_token`; a key set that cannot be fetched gives `jwks_fetch_failed`.
+- Verification needs no secret: it uses only public keys. Secret keys (`sk_live_…`) and
+  organization API keys (`fk_live_…`) are server-only; never ship them in an Android app.
+
 ## SDK contract
 
 This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at
-version 0.11. Token verification and the management API are server-side and live in the server
-SDKs.
+version 0.11, and `verifyToken` of the server part (contract 0.10: EdDSA and ML-DSA-44). The
+management API lives in the server SDKs.
 
 ## License
 

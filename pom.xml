@@ -28,6 +28,7 @@
     <kotlinx.coroutines.version>1.9.0</kotlinx.coroutines.version>
     <kotlinx.serialization.version>1.7.3</kotlinx.serialization.version>
     <junit.version>5.11.0</junit.version>
+    <bouncycastle.version>1.87</bouncycastle.version>
   </properties>
 
   <dependencies>
@@ -53,6 +54,14 @@
       <groupId>com.squareup.okhttp3</groupId>
       <artifactId>okhttp</artifactId>
       <version>${okhttp.version}</version>
+    </dependency>
+
+    <!-- Ed25519 and ML-DSA-44 (FIPS 204) token verification (TokenVerifier); the same library and
+         version as the Java SDK. The JDK has ML-DSA only from Java 24 on, Android not at all. -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcprov-jdk18on</artifactId>
+      <version>${bouncycastle.version}</version>
     </dependency>
 
     <!-- test -->
