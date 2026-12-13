@@ -73,7 +73,16 @@ public class VerificationKey private constructor(
 /**
  * Options of [TokenVerifier.verify].
  *
- * @property applicationId when set, the token's `app` claim must equal it (`wrong_application`).
+ * @property applicationId required by default (fox-operations#3960): every application in a
+ *   region signs with the same region key, so a valid signature alone never says which
+ *   application issued a token. The token's audience (`aud`, falling back to the legacy `app`
+ *   claim) must equal this, or verification fails (`wrong_application`). Leave this `null` and
+ *   set [multiApp] instead for a backend that deliberately serves more than one of your own
+ *   applications and compares the audience itself. Without either, [TokenVerifier.verify] throws
+ *   `missing_application_id`.
+ * @property multiApp explicitly opts out of the [applicationId] requirement, for a backend that
+ *   serves more than one of its own applications and checks the audience itself. Verification
+ *   still runs and returns claims; comparing the audience is the caller's responsibility.
  * @property jwksUrls the key sets to read keys from (each cached for an hour).
  * @property keys keys by `kid` to use instead of fetching a key set (tests, pinned keys).
  * @property issuer the expected `iss`.
@@ -86,6 +95,7 @@ public class VerificationKey private constructor(
  */
 public data class VerifyOptions(
     val applicationId: String? = null,
+    val multiApp: Boolean = false,
     val jwksUrls: List<String> = listOf(FOXLOGIN_JWKS_URL),
     val keys: Map<String, VerificationKey>? = null,
     val issuer: String = FOXLOGIN_ISSUER,
@@ -99,6 +109,11 @@ public data class SessionClaims(
     val sub: String,
     val rgn: String?,
     val app: String?,
+    /**
+     * The application this token was issued for (fox-operations#3960), `aud` in the raw token.
+     * `null` on tokens signed before this claim existed; [audienceOrApp] then falls back to [app].
+     */
+    val aud: String? = null,
     val sid: String?,
     val labels: Map<String, LabelValue>,
     val iat: Long?,
@@ -121,7 +136,11 @@ public data class SessionClaims(
      * returns: a token with requirements is refused with `403 requirements_pending`.
      */
     val req: List<String> = emptyList(),
-)
+) {
+    /** The audience to compare against [VerifyOptions.applicationId]: [aud], or [app] for a
+     * token signed before [aud] existed. */
+    public val audienceOrApp: String? get() = aud ?: app
+}
 
 /**
  * Server-side verification of Fox Login session tokens (SDK contract 0.10, section 2), for JVM
@@ -190,8 +209,17 @@ public class TokenVerifier(
 
         val payload = parseObject(parts[1], "payload")
         val claims = checkClaims(payload, opts.issuer)
-        if (opts.applicationId != null && opts.applicationId != claims.app) {
-            throw FoxLoginError(401, "wrong_application", "The token belongs to another application.")
+        if (opts.applicationId != null) {
+            if (claims.audienceOrApp != opts.applicationId) {
+                throw FoxLoginError(401, "wrong_application", "The token belongs to another application.")
+            }
+        } else if (!opts.multiApp) {
+            throw FoxLoginError(
+                401,
+                "missing_application_id",
+                "Pass VerifyOptions.applicationId (or multiApp = true if this backend deliberately " +
+                    "serves more than one of your applications).",
+            )
         }
         if (claims.req.isNotEmpty()) {
             // A restricted (requirements) session: never treated as signed in.
@@ -401,6 +429,7 @@ public class TokenVerifier(
                 sub = sub,
                 rgn = payload.str("rgn"),
                 app = payload.str("app"),
+                aud = payload.str("aud"),
                 sid = payload.str("sid"),
                 labels = labels,
                 iat = payload.long("iat"),

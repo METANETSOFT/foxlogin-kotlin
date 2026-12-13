@@ -4,6 +4,20 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+### Security fix (fox-operations#3960): mandatory application id / audience
+
+- `TokenVerifier.verify` now requires `VerifyOptions.applicationId` by default. Every
+  application in a region signs session tokens with the same region key, so a valid signature
+  alone never proved which application issued a token; a backend that forgot to check `app`
+  could accept any tenant's token, including one an attacker signed up for free and set
+  `labels = {"role": "admin"}` or a victim's `email`/`email_verified` on. Omitting
+  `applicationId` now throws `FoxLoginError` `missing_application_id` (401) instead of silently
+  verifying. Pass `multiApp = true` to opt out explicitly for a backend that deliberately serves
+  more than one of your own applications and checks the audience itself.
+- `SessionClaims` gains `aud`, the application the token was issued for. New tokens carry `aud`;
+  `audienceOrApp` falls back to the legacy `app` claim for tokens signed before `aud` existed, so
+  existing tokens keep verifying once `applicationId` is passed.
+
 ### Breaking changes (flexible sign-in identifiers)
 
 - `User.email` is nullable (`String?`, default `null`) and `emailVerified` defaults to `false`:

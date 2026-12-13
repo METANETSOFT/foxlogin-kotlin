@@ -68,7 +68,7 @@ class TokenVerifierTest {
         return "$input.${b64(sig)}"
     }
 
-    private suspend fun refused(token: String, options: VerifyOptions = VerifyOptions(keys = keys)): FoxLoginError =
+    private suspend fun refused(token: String, options: VerifyOptions = VerifyOptions(keys = keys, multiApp = true)): FoxLoginError =
         assertFailsWith<FoxLoginError> { TokenVerifier().verify(token, options) }
 
     @Test
@@ -104,10 +104,10 @@ class TokenVerifierTest {
 
     @Test
     fun theApplicationsAlgorithmCanBePinned() = runTest {
-        val e = refused(token("EdDSA", ED_KID), VerifyOptions(keys = keys, algorithm = "ML-DSA-44"))
+        val e = refused(token("EdDSA", ED_KID), VerifyOptions(keys = keys, algorithm = "ML-DSA-44", multiApp = true))
         assertTrue("signed with ML-DSA-44" in e.message!!)
-        TokenVerifier().verify(token("ML-DSA-44", ML_KID), VerifyOptions(keys = keys, algorithm = "ML-DSA-44"))
-        assertEquals("invalid_option", refused(token("EdDSA", ED_KID), VerifyOptions(keys = keys, algorithm = "RS256")).code)
+        TokenVerifier().verify(token("ML-DSA-44", ML_KID), VerifyOptions(keys = keys, algorithm = "ML-DSA-44", multiApp = true))
+        assertEquals("invalid_option", refused(token("EdDSA", ED_KID), VerifyOptions(keys = keys, algorithm = "RS256", multiApp = true)).code)
     }
 
     @Test
@@ -123,9 +123,9 @@ class TokenVerifierTest {
                 assertTrue("wrong length" in refused("${parts[0]}.${parts[1]}.${b64(ByteArray(64))}").message!!)
             }
             assertTrue("expired" in refused(token(alg, kid, claims(exp = now() - 61))).message!!)
-            TokenVerifier().verify(token(alg, kid, claims(exp = now() - 30)), VerifyOptions(keys = keys)) // leeway
+            TokenVerifier().verify(token(alg, kid, claims(exp = now() - 30)), VerifyOptions(keys = keys, multiApp = true)) // leeway
             assertTrue("not valid yet" in refused(token(alg, kid, claims(""","nbf":${now() + 120}"""))).message!!)
-            TokenVerifier().verify(token(alg, kid, claims(""","nbf":${now() + 30}""")), VerifyOptions(keys = keys))
+            TokenVerifier().verify(token(alg, kid, claims(""","nbf":${now() + 30}""")), VerifyOptions(keys = keys, multiApp = true))
             assertTrue("issuer" in refused(token(alg, kid, claims(iss = "https://evil.example"))).message!!)
             assertTrue("subject" in refused(token(alg, kid, claims(sub = ""))).message!!)
             assertEquals("wrong_application",
@@ -167,16 +167,16 @@ class TokenVerifierTest {
             }.build()
         var clock = 1_000_000L
         val verifier = TokenVerifier(http) { clock }
-        verifier.verify(token("ML-DSA-44", ML_KID))
-        verifier.verify(token("EdDSA", ED_KID))
+        verifier.verify(token("ML-DSA-44", ML_KID), VerifyOptions(multiApp = true))
+        verifier.verify(token("EdDSA", ED_KID), VerifyOptions(multiApp = true))
         assertEquals(1, fetches)
-        assertFailsWith<FoxLoginError> { verifier.verify(token("EdDSA", "new")) }
+        assertFailsWith<FoxLoginError> { verifier.verify(token("EdDSA", "new"), VerifyOptions(multiApp = true)) }
         assertEquals(1, fetches) // within 30 s of the last fetch
         clock += 31_000
-        assertFailsWith<FoxLoginError> { verifier.verify(token("EdDSA", "new")) }
+        assertFailsWith<FoxLoginError> { verifier.verify(token("EdDSA", "new"), VerifyOptions(multiApp = true)) }
         assertEquals(2, fetches)
         clock += 60 * 60 * 1000L
-        verifier.verify(token("EdDSA", ED_KID))
+        verifier.verify(token("EdDSA", ED_KID), VerifyOptions(multiApp = true))
         assertEquals(3, fetches) // expired after an hour
     }
 
@@ -195,7 +195,7 @@ class TokenVerifierTest {
     @Test
     fun requireFreshAuthChecksAuthTimeAndTheSecondFactor() = runTest {
         val n = now()
-        val fresh = TokenVerifier().verify(token("EdDSA", ED_KID, claims(""","auth_time":${n - 60}""")), VerifyOptions(keys = keys))
+        val fresh = TokenVerifier().verify(token("EdDSA", ED_KID, claims(""","auth_time":${n - 60}""")), VerifyOptions(keys = keys, multiApp = true))
         TokenVerifier.requireFreshAuth(fresh, maxAgeSeconds = 300)
         val e = assertFailsWith<FoxLoginError> { TokenVerifier.requireFreshAuth(fresh, maxAgeSeconds = 30) }
         assertEquals("step_up_required", e.code)
@@ -203,7 +203,7 @@ class TokenVerifierTest {
         assertEquals("password", e.details["factor"])
         assertEquals("mfa", assertFailsWith<FoxLoginError> { TokenVerifier.requireFreshAuth(fresh, mfa = true) }.details["factor"])
         val mfa = TokenVerifier().verify(token("ML-DSA-44", ML_KID, claims(""","auth_time":$n,"mfa":true,"mfa_time":${n - 600}""")),
-            VerifyOptions(keys = keys))
+            VerifyOptions(keys = keys, multiApp = true))
         TokenVerifier.requireFreshAuth(mfa, mfa = true)
         assertFailsWith<FoxLoginError> { TokenVerifier.requireFreshAuth(mfa, mfaMaxAgeSeconds = 300) }
     }

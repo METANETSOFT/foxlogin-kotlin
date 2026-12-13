@@ -360,7 +360,7 @@ class FlexibleIdentifiersTest {
             val claims =
                 TokenVerifier().verify(
                     signed(""","phone_number":"+905321234567","phone_number_verified":true,"preferred_username":"ece""""),
-                    VerifyOptions(keys = keys),
+                    VerifyOptions(keys = keys, multiApp = true),
                 )
             assertNull(claims.email)
             assertEquals("+905321234567", claims.phoneNumber)
@@ -370,12 +370,12 @@ class FlexibleIdentifiersTest {
 
             val e =
                 assertFailsWith<FoxLoginError> {
-                    TokenVerifier().verify(signed(""","req":["data_required"]"""), VerifyOptions(keys = keys))
+                    TokenVerifier().verify(signed(""","req":["data_required"]"""), VerifyOptions(keys = keys, multiApp = true))
                 }
             assertEquals(403, e.status)
             assertEquals(FoxLoginErrorCodes.REQUIREMENTS_PENDING, e.code)
             assertEquals(listOf("data_required"), e.details["requirements"])
             // An empty req list is a full session.
-            TokenVerifier().verify(signed(""","req":[]"""), VerifyOptions(keys = keys))
+            TokenVerifier().verify(signed(""","req":[]"""), VerifyOptions(keys = keys, multiApp = true))
         }
 }

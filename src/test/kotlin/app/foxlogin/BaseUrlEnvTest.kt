@@ -144,7 +144,7 @@ class BaseUrlEnvTest {
                 )
             val input = "$header.$payload".toByteArray()
             val sig = Ed25519Signer().run { init(true, edPrivate); update(input, 0, input.size); generateSignature() }
-            val claims = TokenVerifier(http).verify("$header.$payload.${b64(sig)}")
+            val claims = TokenVerifier(http).verify("$header.$payload.${b64(sig)}", VerifyOptions(multiApp = true))
             assertEquals("usr_eu_1", claims.sub)
             assertEquals("https://api-env.foxlogin.app$DISCOVERY_PATH", calls[0])
             assertTrue("https://eu-auth-env.foxlogin.app/.well-known/jwks.json" in calls)
