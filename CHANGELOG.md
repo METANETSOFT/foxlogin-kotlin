@@ -4,6 +4,19 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+- Frontend and server entry points. `app.foxlogin.frontend.FoxLoginFrontend` is the core app
+  client (configuration, sign-up, password and email-code sign-in, password reset, `verifyMfa`,
+  tokens, profile, sign-out, `locate` / `checkAvailability` / `checkIp`, discovery, `request`).
+  Social sign-in, magic links, passkeys, two-factor setup and step-up, SMS sign-in, hosted pages
+  and invitations are separate packages of extension functions on it
+  (`app.foxlogin.frontend.social`, `.magiclink`, `.passkeys`, `.mfa`, `.sms`, `.hosted`,
+  `.invitations`), so R8 / ProGuard drop the ones an app does not import. The new
+  `handleMagicLinkRedirect` (magiclink) signs in from a sign-in link; the social `handleRedirect`
+  handles social returns only. `app.foxlogin.server` names the server side (`TokenVerifier`,
+  `VerificationKey`, `VerifyOptions`, `SessionClaims`, type aliases of the same classes). This SDK
+  has no Management API client, so there is no `FoxLoginServer`. `FoxLoginClient` keeps every
+  method (it is now `FoxLoginFrontend` plus all features; its `handleRedirect` still handles
+  social returns and sign-in links), and every name in `app.foxlogin` stays.
 - `FOXLOGIN_BASE_URL` environment variable (read with `System.getenv`; trimmed, trailing `/`
   removed, empty = unset): the deployment root where the discovery document is served. With
   neither `baseUrl` nor `discoveryUrl`, `FoxLoginClient` reads the document there, takes region

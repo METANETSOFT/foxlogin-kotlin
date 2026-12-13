@@ -48,6 +48,61 @@ This SDK takes only the publishable key (`pk_live_…`), which is safe to ship i
 keys (`sk_live_…`) and organization API keys (`fk_live_…`) belong on your server, where a server
 SDK calls the Management API with them. Never put them in an app.
 
+## Two entry points: frontend and server
+
+The import says which side code is for:
+
+| Import | What | Key |
+|---|---|---|
+| `app.foxlogin.frontend.FoxLoginFrontend` | the core app client: configuration, sign-up (one call and in steps), password and email-code sign-in, password reset (code and link), `verifyMfa` with a code, tokens and refresh, profile, sign-out, `locate` / `checkAvailability` / `checkIp`, discovery and `request` (also for the user's own sessions) | publishable key (`pk_live_…`) |
+| `app.foxlogin.server.TokenVerifier` | verify session tokens on your JVM backend (also `VerificationKey`, `VerifyOptions`, `SessionClaims`) | public keys only |
+| `app.foxlogin.FoxLoginClient` | the frontend with every feature as a member (as before) | publishable key |
+
+Each frontend feature is its own package of extension functions on `FoxLoginFrontend`, compiled
+into its own classes. An app that does not import a feature never references those classes, so
+R8 / ProGuard (Android release builds, `minifyEnabled true`) drop them:
+
+| Import | Feature |
+|---|---|
+| `app.foxlogin.frontend.social.*` | Google, Microsoft, GitHub, Apple: `oauthSignInUrl`, `googleSignInUrl`, `handleRedirect` (social returns only), `exchangeGoogleCode`, `completeGoogleSignUp`, `parseGoogleRedirect` |
+| `app.foxlogin.frontend.magiclink.*` | sign-in links: `sendMagicLink`, `signInWithMagicLink`, `handleMagicLinkRedirect` |
+| `app.foxlogin.frontend.passkeys.*` | passkeys: registration, list / rename / delete, passkey sign-in, passkey as second factor |
+| `app.foxlogin.frontend.mfa.*` | authenticator app (TOTP), SMS second factor, `stepUp` |
+| `app.foxlogin.frontend.sms.*` | sign-in with an SMS code: `sendSmsCode`, `signInWithSms` |
+| `app.foxlogin.frontend.hosted.*` | hosted pages: `createPkce()`, `hostedSignInUrl`, `handleHostedRedirect`, `exchangeHostedCode`, `hostedSignOutUrl` |
+| `app.foxlogin.frontend.invitations.*` | invitation links: `lookupInvitation`, `acceptInvitation` |
+
+```kotlin
+// Frontend (Android app): the core plus only the features you use.
+import app.foxlogin.frontend.FoxLoginFrontend
+import app.foxlogin.frontend.social.handleRedirect
+import app.foxlogin.frontend.social.oauthSignInUrl
+
+val fox = FoxLoginFrontend(publishableKey = "pk_live_eu_...")
+fox.signIn(email = "a@b.com", password = "secret12")
+val url = fox.oauthSignInUrl(provider = "github", redirectUri = "myapp://auth")
+// back on myapp://auth:
+val result = fox.handleRedirect(returnedUrl)
+```
+
+```kotlin
+// Server (your JVM backend): verify the token the app sends.
+import app.foxlogin.server.TokenVerifier
+
+val verifier = TokenVerifier()
+val claims = verifier.verify(bearerToken)
+println(claims.sub)
+```
+
+`FoxLoginClient` stays and keeps every method; it is `FoxLoginFrontend` plus all features. Its
+`handleRedirect` handles both social returns and sign-in links; with the feature packages, the
+social `handleRedirect` returns `null` for a sign-in link and `handleMagicLinkRedirect` handles
+it. The server names are type aliases of the classes in `app.foxlogin` (which keeps them for
+existing code and Java callers); import them by name rather than together with a star import of
+`app.foxlogin.*`. This SDK has no Management API client: use a server SDK for that (in their
+naming, `FoxLoginServer`). The model types (`User`, `SignInResult`, `FoxLoginError`, ...) stay in
+`app.foxlogin`.
+
 ## Quick start
 
 ```kotlin
