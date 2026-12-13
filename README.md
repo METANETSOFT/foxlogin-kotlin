@@ -100,7 +100,7 @@ social `handleRedirect` returns `null` for a sign-in link and `handleMagicLinkRe
 it. The server names are type aliases of the classes in `app.foxlogin` (which keeps them for
 existing code and Java callers); import them by name rather than together with a star import of
 `app.foxlogin.*`. This SDK has no Management API client: use a server SDK for that (in their
-naming, `FoxLoginServer`). The model types (`User`, `SignInResult`, `FoxLoginError`, ...) stay in
+naming, `FoxLoginServer`; also for `setLabels`, owner identifier management and `links.verify`). The model types (`User`, `SignInResult`, `FoxLoginError`, ...) stay in
 `app.foxlogin`.
 
 ## Quick start
@@ -123,6 +123,9 @@ when (val result = fox.verifySignUp(email = "jane@example.com", code = "123456")
     }
     is SignInResult.MfaSetupRequired -> {
         // the application requires 2FA: see "Two-factor authentication" below
+    }
+    is SignInResult.Requirements -> {
+        // the user still owes data or a verification: see "Sign-in requirements" below
     }
 }
 
@@ -170,6 +173,89 @@ Every method on `FoxLoginClient` is a `suspend` function — call it from a coro
 access token when it has less than 60 seconds left; if several coroutines call `getToken()`
 concurrently, they share exactly one network refresh (refresh tokens rotate, so running two
 refreshes in parallel would be detected as reuse and end the session).
+
+### Email, phone or username (flexible identifiers)
+
+An application decides which identifiers people sign up and sign in with
+(`fox.getAppConfig().identifiers`: `email`, `phone`, `username` each `off` / `optional` /
+`required`, `guest`, `defaultCallingCode`). A user may have no email: `User.email` is nullable,
+and `User.phone`, `phoneVerified`, `username` and `identifiers` (each `Identifier` with `kind`,
+`value`, `verified`, `primary`, `source`, `state`) tell the rest.
+
+```kotlin
+// Sign up with any identifier the application takes. Email or phone: a code is sent.
+val r = fox.signUp(phone = "+905321234567", password = "s3cret!", country = "TR")
+r.channel // "phone" (or "email")
+fox.verifySignUp(phone = "+905321234567", code = "123456")
+
+// Username only: the account is created at once; r.result is the SignInResult.
+val u = fox.signUp(username = "jane", password = "s3cret!", country = "TR")
+
+// Guest accounts (when the application has them on; else 403 guest_disabled):
+fox.signUpAsGuest(country = "TR") // the user gets a random username, guest-…
+
+// Sign in with whatever was typed in one box (email, +phone, national number, username):
+fox.signInWithIdentifier(identifier = "0532 123 45 67", password = "s3cret!")
+fox.sendIdentifierSignInCode("jane@example.com")               // email code or SMS by kind
+fox.signInWithIdentifierCode("jane@example.com", code = "123456")
+fox.startPasswordResetWithIdentifier("+905321234567")           // SMS code for a phone
+fox.confirmPasswordResetWithIdentifier("+905321234567", code = "123456", password = "new-s3cret!")
+fox.locate(identifier = "jane")
+```
+
+`identifierKind(typed, defaultCallingCode)` reads the box the way the server does (`@` → email,
+`+…` → phone, a national number with the application's calling code → phone, else username),
+and `fox.hostForIdentifier(typed)` gives the region host the identifier signs in at. Users can no
+longer pick labels at sign-up (the server answers `400 labels_not_allowed`); let your backend set
+them with a server SDK's `setLabels` and the secret key.
+
+### Sign-in requirements
+
+A sign-in can succeed while the user still owes something: a required field
+(`data_required`), a required identifier or its verification (`verification_required`), or
+two-factor setup. Then every sign-in call returns `SignInResult.Requirements`, and nothing is
+stored: its `requirementsToken` only works for meeting the requirements.
+
+```kotlin
+when (val r = fox.signInWithIdentifier("jane", "s3cret!")) {
+    is SignInResult.Requirements -> {
+        r.details.fields       // e.g. ["name"]
+        r.details.identifiers  // missing kinds, e.g. ["email"]
+        r.details.verify       // values waiting for a code
+        fox.updateProfile(name = "Jane", requirementsToken = r.requirementsToken)
+        fox.startIdentifierChange("add", "email", value = "jane@example.com", requirementsToken = r.requirementsToken)
+        // ... confirmIdentifierChange(change.id, code, requirementsToken = r.requirementsToken)
+        when (val done = fox.completeRequirements(r.requirementsToken)) {
+            is SignInResult.SignedIn -> { /* stored */ }
+            else -> { /* still owed: Requirements again, or MfaSetupRequired */ }
+        }
+    }
+    else -> {}
+}
+```
+
+Any other call with that token, and `TokenVerifier.verify` on your backend, answers
+`403 requirements_pending`.
+
+### Manage identifiers
+
+The signed-in user adds, changes and deletes emails, phone numbers and usernames
+(`app.foxlogin.frontend.identifiers`, or members of `FoxLoginClient`). Every change needs a strong
+factor enrolled (an authenticator app, a passkey or recovery codes; otherwise
+`403 strong_factor_required` with `details["factors"]`); SMS and email codes never count as one.
+
+```kotlin
+val mine = fox.listIdentifiers() // identifiers, factors (totp, passkey, recoveryCodes), frozen
+val change = fox.startIdentifierChange(action = "change", kind = "email", identifierId = "idn_…", value = "new@example.com")
+fox.submitIdentifierChangeOldCode(change.id, code = "111111")          // step old_code
+fox.submitIdentifierChangeFactor(change.id, StrongFactor(totp = "222222")) // step factor
+fox.confirmIdentifierChange(change.id, code = "333333")                // code sent to the new value
+// also: resendIdentifierChangeCode, cancelIdentifierChange, makeIdentifierPrimary,
+// identifierChangePasskeyOptions (passkey factor), disputeIdentifierChange(token) from the
+// notice link, restoreIdentifierDispute(disputeId, StrongFactor(...))
+```
+
+`updateProfile` no longer changes identifiers (`409 identifier_change_required`).
 
 ### Where users are stored
 
@@ -457,7 +543,8 @@ fox.updateProfile(name = "Ece", profile = mapOf("username" to "ece")) // only "u
 ```
 
 Both need a signed-in user (otherwise `FoxLoginError` `signed_out`, 401) and update the stored
-user and `authState`. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
+user and `authState`; with `requirementsToken = …` they work for a restricted session instead
+and store nothing. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
 `field_taken` (409), with `details["field"]`.
 
 ## Session storage
@@ -526,6 +613,13 @@ try {
     }
 }
 ```
+
+`FoxLoginErrorCodes` names the identifier codes: `STRONG_FACTOR_REQUIRED` (403,
+`details["factors"]`), `LINK_STALE` (410), `REQUIREMENTS_PENDING` (403), `IDENTIFIER_TAKEN`,
+`IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER` (409),
+`IDENTIFIERS_FROZEN` (423), `LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER` (400), `GUEST_DISABLED`
+(403), `PLAN_LIMIT` (402), `CUSTOM_FIELD_NOT_DELETABLE` (422), `INVALID_PHONE`,
+`INVALID_USERNAME`.
 
 ## Region
 
@@ -634,6 +728,11 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 - Then `iss` (`https://api.foxlogin.app`), `exp` and `nbf` (60 s leeway), `sub` and, when given,
   `applicationId` (`wrong_application`). Failures throw `FoxLoginError` with status 401 and code
   `invalid_token`; a key set that cannot be fetched gives `jwks_fetch_failed`.
+- A token with a non-empty `req` claim (a sign-in that still owes requirements) is refused with
+  status 403 `requirements_pending` (`details["requirements"]`); it is never a signed-in user.
+- `claims.email` / `emailVerified` are `null` for a user without an email; with the
+  application's identifier claims on, `phoneNumber`, `phoneNumberVerified` and
+  `preferredUsername` are set.
 - Verification needs no secret: it uses only public keys. Secret keys (`sk_live_…`) and
   organization API keys (`fk_live_…`) are server-only; never ship them in an Android app.
 

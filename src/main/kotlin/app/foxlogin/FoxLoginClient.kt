@@ -5,6 +5,17 @@ import app.foxlogin.frontend.hosted.exchangeHostedCode
 import app.foxlogin.frontend.hosted.handleHostedRedirect
 import app.foxlogin.frontend.hosted.hostedSignInUrl
 import app.foxlogin.frontend.hosted.hostedSignOutUrl
+import app.foxlogin.frontend.identifiers.cancelIdentifierChange
+import app.foxlogin.frontend.identifiers.confirmIdentifierChange
+import app.foxlogin.frontend.identifiers.disputeIdentifierChange
+import app.foxlogin.frontend.identifiers.identifierChangePasskeyOptions
+import app.foxlogin.frontend.identifiers.listIdentifiers
+import app.foxlogin.frontend.identifiers.makeIdentifierPrimary
+import app.foxlogin.frontend.identifiers.resendIdentifierChangeCode
+import app.foxlogin.frontend.identifiers.restoreIdentifierDispute
+import app.foxlogin.frontend.identifiers.startIdentifierChange
+import app.foxlogin.frontend.identifiers.submitIdentifierChangeFactor
+import app.foxlogin.frontend.identifiers.submitIdentifierChangeOldCode
 import app.foxlogin.frontend.invitations.acceptInvitation
 import app.foxlogin.frontend.invitations.lookupInvitation
 import app.foxlogin.frontend.magiclink.handleMagicLinkRedirect
@@ -64,7 +75,7 @@ public fun parseGoogleRedirect(url: String, expectedState: String? = null): Goog
 /**
  * End-user client with every feature: [FoxLoginFrontend] (the core: sign-up, sign-in, tokens,
  * profile, sign-out, discovery) plus social sign-in, magic links, passkeys, two-factor, SMS
- * sign-in, hosted pages and invitations as members. One instance per application.
+ * sign-in, hosted pages, invitations and identifier management as members. One instance per application.
  *
  * ```kotlin
  * val fox = FoxLoginClient(publishableKey = "pk_live_eu_...")
@@ -76,7 +87,7 @@ public fun parseGoogleRedirect(url: String, expectedState: String? = null): Goog
  * Kept as it was for existing code. A new app that wants R8 / ProGuard to drop the features it
  * does not use takes [FoxLoginFrontend] and imports only the feature packages it needs
  * (`app.foxlogin.frontend.social`, `.magiclink`, `.passkeys`, `.mfa`, `.sms`, `.hosted`,
- * `.invitations`). See [FoxLoginFrontend] for routing, discovery and `FOXLOGIN_BASE_URL`.
+ * `.invitations`, `.identifiers`). See [FoxLoginFrontend] for routing, discovery and `FOXLOGIN_BASE_URL`.
  */
 public class FoxLoginClient(
     publishableKey: String,
@@ -264,6 +275,54 @@ public class FoxLoginClient(
     /** [finishPasskeyMfa] with the credential as JSON text. */
     public suspend fun finishPasskeyMfa(mfaToken: String, passkeyToken: String, credentialJson: String): User =
         core.finishPasskeyMfa(mfaToken, passkeyToken, credentialJson)
+
+    // ---- Sign-in identifiers (app.foxlogin.frontend.identifiers) ----
+
+    /** The user's identifiers, enrolled strong factors and whether changes are frozen. */
+    public suspend fun listIdentifiers(requirementsToken: String? = null): IdentifierList = core.listIdentifiers(requirementsToken)
+
+    /** Starts adding (`add`), changing (`change`) or deleting (`delete`) an identifier of [kind]. */
+    public suspend fun startIdentifierChange(
+        action: String,
+        kind: String,
+        identifierId: String? = null,
+        value: String? = null,
+        requirementsToken: String? = null,
+    ): IdentifierChange = core.startIdentifierChange(action, kind, identifierId, value, requirementsToken)
+
+    /** The `old_code` step of an identifier change. */
+    public suspend fun submitIdentifierChangeOldCode(changeId: String, code: String, requirementsToken: String? = null): IdentifierChange =
+        core.submitIdentifierChangeOldCode(changeId, code, requirementsToken)
+
+    /** Passkey request options for the `factor` step of an identifier change. */
+    public suspend fun identifierChangePasskeyOptions(changeId: String, requirementsToken: String? = null): PasskeyChallenge =
+        core.identifierChangePasskeyOptions(changeId, requirementsToken)
+
+    /** The `factor` step: TOTP, recovery code or passkey (never SMS/email codes). */
+    public suspend fun submitIdentifierChangeFactor(changeId: String, factor: StrongFactor, requirementsToken: String? = null): IdentifierChange =
+        core.submitIdentifierChangeFactor(changeId, factor, requirementsToken)
+
+    /** Applies the change with the code sent to the new value (none for usernames and deletes). */
+    public suspend fun confirmIdentifierChange(changeId: String, code: String? = null, requirementsToken: String? = null): IdentifierChangeResult =
+        core.confirmIdentifierChange(changeId, code, requirementsToken)
+
+    /** Sends the pending code of an identifier change again. */
+    public suspend fun resendIdentifierChangeCode(changeId: String, requirementsToken: String? = null): StatusResult =
+        core.resendIdentifierChangeCode(changeId, requirementsToken)
+
+    /** Cancels a pending identifier change. */
+    public suspend fun cancelIdentifierChange(changeId: String, requirementsToken: String? = null): Unit =
+        core.cancelIdentifierChange(changeId, requirementsToken)
+
+    /** Makes a verified extra value the primary one of its kind. */
+    public suspend fun makeIdentifierPrimary(identifierId: String): IdentifierList = core.makeIdentifierPrimary(identifierId)
+
+    /** Disputes a change with the token from the notice link (no sign-in); freezes changes. */
+    public suspend fun disputeIdentifierChange(token: String): JsonElement = core.disputeIdentifierChange(token)
+
+    /** Restores the old value of a disputed change with a strong factor enrolled before it. */
+    public suspend fun restoreIdentifierDispute(disputeId: String, factor: StrongFactor): IdentifierChangeResult =
+        core.restoreIdentifierDispute(disputeId, factor)
 
     // ---- Hosted pages (app.foxlogin.frontend.hosted) ----
 

@@ -107,9 +107,20 @@ public data class SessionClaims(
     val authTime: Long?,
     val mfa: Boolean,
     val mfaTime: Long?,
+    /** The user's email; `null` when the account has none or the application does not put it in tokens. */
     val email: String?,
     val emailVerified: Boolean?,
     val raw: JsonObject,
+    /** `phone_number` (E.164), with the application's identifier claims on; otherwise `null`. */
+    val phoneNumber: String? = null,
+    val phoneNumberVerified: Boolean? = null,
+    /** `preferred_username`, with the application's identifier claims on; otherwise `null`. */
+    val preferredUsername: String? = null,
+    /**
+     * `req`: the open requirements of a restricted session. Always empty in claims [TokenVerifier.verify]
+     * returns: a token with requirements is refused with `403 requirements_pending`.
+     */
+    val req: List<String> = emptyList(),
 )
 
 /**
@@ -126,7 +137,9 @@ public data class SessionClaims(
  * not-before (60 s leeway), subject and optionally the application are checked.
  *
  * Failures throw [FoxLoginError] with status 401 and code `invalid_token` (or `wrong_application`),
- * or `jwks_fetch_failed` when no key set could be read.
+ * or `jwks_fetch_failed` when no key set could be read. A valid token of a sign-in that still has
+ * requirements to meet (a non-empty `req` claim) throws status 403 `requirements_pending`
+ * (`details["requirements"]`): it is never treated as signed in.
  */
 public class TokenVerifier(
     private val httpClient: OkHttpClient = OkHttpClient(),
@@ -179,6 +192,15 @@ public class TokenVerifier(
         val claims = checkClaims(payload, opts.issuer)
         if (opts.applicationId != null && opts.applicationId != claims.app) {
             throw FoxLoginError(401, "wrong_application", "The token belongs to another application.")
+        }
+        if (claims.req.isNotEmpty()) {
+            // A restricted (requirements) session: never treated as signed in.
+            throw FoxLoginError(
+                403,
+                "requirements_pending",
+                "This sign-in still has requirements to meet; the token only works for meeting them.",
+                details = mapOf("requirements" to claims.req),
+            )
         }
         return claims
     }
@@ -391,6 +413,11 @@ public class TokenVerifier(
                 email = payload.str("email"),
                 emailVerified = (payload["email_verified"] as? JsonPrimitive)?.booleanOrNull,
                 raw = payload,
+                phoneNumber = payload.str("phone_number"),
+                phoneNumberVerified = (payload["phone_number_verified"] as? JsonPrimitive)?.booleanOrNull,
+                preferredUsername = payload.str("preferred_username"),
+                req = (payload["req"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                    ?: emptyList(),
             )
         }
 

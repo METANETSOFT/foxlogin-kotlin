@@ -15,6 +15,7 @@ import app.foxlogin.IpCheck
 import app.foxlogin.LocateResponse
 import app.foxlogin.LocateResult
 import app.foxlogin.MemorySessionStorage
+import app.foxlogin.RequirementDetails
 import app.foxlogin.Session
 import app.foxlogin.SessionStorage
 import app.foxlogin.SignInMethods
@@ -28,6 +29,7 @@ import app.foxlogin.User
 import app.foxlogin.discoveryDocumentUrl
 import app.foxlogin.envBaseUrl
 import app.foxlogin.fillPath
+import app.foxlogin.identifierKind
 import app.foxlogin.isValidEmail
 import app.foxlogin.json
 import app.foxlogin.keyRegion
@@ -204,6 +206,17 @@ public open class FoxLoginFrontend(
     }
 
     internal suspend fun save(user: User, tokens: TokenPair, host: String? = null) {
+        // A restricted (requirements) token is never stored as a signed-in session.
+        val req = reqOfToken(tokens.accessToken)
+        if (req.isNotEmpty()) {
+            requirementsHosts[tokens.accessToken] = host ?: session?.host ?: entryHost()
+            throw FoxLoginError(
+                status = 403,
+                code = "requirements_pending",
+                message = "This sign-in still has requirements to meet.",
+                details = mapOf("requirements" to req, "requirements_token" to tokens.accessToken),
+            )
+        }
         val stored =
             StoredSession(
                 host = host ?: session?.host,
@@ -316,23 +329,54 @@ public open class FoxLoginFrontend(
     }
 
     /**
-     * Host for a sign-in [identifier]: located by `username` when it has no `@` and the
-     * application has username sign-in on ([SignInMethods.username]), else by `email`.
+     * The region host where a sign-in [identifier] (what the user typed in the sign-in box)
+     * signs in, located once and cached. Read like the server reads it ([identifierKind] with
+     * the application's `default_calling_code`): an email, a phone number, or a username (by
+     * `email` when the application has neither username sign-in nor identifier settings, like
+     * older servers). Falls back to the entry host.
      */
-    private suspend fun hostForIdentifier(identifier: String): String {
-        if (!identifier.contains('@') && configOrNull()?.signIn?.username == true) return hostForUsername(identifier)
-        return hostForEmail(identifier)
+    public suspend fun hostForIdentifier(identifier: String): String {
+        val cfg = configOrNull()
+        val (kind, value) = identifierKind(identifier, cfg?.identifiers?.defaultCallingCode)
+        return when (kind) {
+            "email" -> hostForEmail(value)
+            "phone" -> hostForPhone(value)
+            else ->
+                if (cfg?.signIn?.username == true || (cfg?.identifiers?.username ?: "off") != "off") hostForUsername(value)
+                else hostForEmail(identifier)
+        }
     }
 
+    /** Host for a body that names exactly one of [email], [phone] or [identifier]. */
+    private suspend fun hostForChannel(email: String?, phone: String?, identifier: String?): String =
+        when {
+            email != null -> hostForEmail(email)
+            phone != null -> hostForPhone(phone)
+            identifier != null -> hostForIdentifier(identifier)
+            else -> entryHost()
+        }
+
     /**
-     * The region of a user (`POST /v1/client/locate`), by exactly one of [email], [phone] or
-     * [username]. Fox Login answers without telling whether the account exists. The sign-in
-     * methods locate on their own; this is for apps that route other calls themselves.
+     * The region of a user (`POST /v1/client/locate`), by exactly one of [email], [phone],
+     * [username] or [identifier] (what the user typed in the sign-in box; the server reads it).
+     * Fox Login answers without telling whether the account exists. The sign-in methods locate
+     * on their own; this is for apps that route other calls themselves.
      */
-    public suspend fun locate(email: String? = null, phone: String? = null, username: String? = null): LocateResult {
-        val given = listOfNotNull(email?.let { "email" to it }, phone?.let { "phone" to it }, username?.let { "username" to it })
+    public suspend fun locate(
+        email: String? = null,
+        phone: String? = null,
+        username: String? = null,
+        identifier: String? = null,
+    ): LocateResult {
+        val given =
+            listOfNotNull(
+                email?.let { "email" to it },
+                phone?.let { "phone" to it },
+                username?.let { "username" to it },
+                identifier?.let { "identifier" to it },
+            )
         if (given.size != 1) {
-            throw FoxLoginError(status = 0, code = "invalid_field", message = "Pass exactly one of email, phone or username.")
+            throw FoxLoginError(status = 0, code = "invalid_field", message = "Pass exactly one of email, phone, username or identifier.")
         }
         val (field, value) = given.single()
         val body = buildJsonObject { put(field, value) }.toString()
@@ -440,23 +484,31 @@ public open class FoxLoginFrontend(
     }
 
     /**
-     * Always resolves to `verification_sent`, also when [email] already has an account. [country]
-     * must be an ISO 3166-1 alpha-2 code; the user is stored in that country's region and the
-     * request goes there. [profile] holds the values of the application's user fields (see
-     * [getAppConfig]); values may be strings, numbers, booleans, lists or maps.
+     * Creates an account with any of [email], [phone] (international, e.g. `+905321234567`)
+     * and [username], as the application's identifier settings allow ([AppConfig.identifiers]).
+     * With an email or a phone a code is sent (to the email when given, else by SMS) and the
+     * result is `verification_sent` with its [SignUpResult.channel], also when the value already
+     * has an account; finish with [verifySignUp]. With only a username the account is created
+     * at once and [SignUpResult.result] holds the sign-in outcome (the session is stored when
+     * signed in). [password] may be left out when the application signs in without one.
+     * [country] must be an ISO 3166-1 alpha-2 code; the user is stored in that country's
+     * region and the request goes there. [profile] holds the values of the application's user
+     * fields (see [getAppConfig]). Users can no longer pick labels at sign-up.
      *
-     * A malformed [email] throws [FoxLoginError] `invalid_email`, a `phone` in [profile] that is
-     * not an international number throws `invalid_field` (both with status 0, before anything is
-     * sent; see [isValidEmail] and [normalizePhone]).
+     * A malformed [email] throws [FoxLoginError] `invalid_email`, a [phone] (or a `phone` in
+     * [profile]) that is not an international number throws `invalid_field`, and no identifier
+     * at all throws `missing_identifier` (all with status 0, before anything is sent).
      */
     public suspend fun signUp(
-        email: String,
-        password: String,
+        email: String? = null,
+        password: String? = null,
         country: String,
         name: String? = null,
         profile: Map<String, Any?>? = null,
+        phone: String? = null,
+        username: String? = null,
     ): SignUpResult {
-        if (!isValidEmail(email)) {
+        if (email != null && !isValidEmail(email)) {
             throw FoxLoginError(
                 status = 0,
                 code = "invalid_email",
@@ -464,41 +516,78 @@ public open class FoxLoginFrontend(
                 details = mapOf("field" to "email"),
             )
         }
-        val phone = profile?.get("phone")
-        if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) {
-            throw FoxLoginError(
-                status = 0,
-                code = "invalid_field",
-                message = "phone: an international number such as +905321234567.",
-                details = mapOf("field" to "phone"),
-            )
-        }
+        if (phone != null && normalizePhone(phone) == null) throw invalidPhone()
+        if (email == null && phone == null && username == null) throw missingIdentifier()
+        profileOrThrow(profile)
         val body =
             buildJsonObject {
-                put("email", email)
-                put("password", password)
+                if (email != null) put("email", email)
+                if (phone != null) put("phone", normalizePhone(phone))
+                if (username != null) put("username", username)
+                if (password != null) put("password", password)
                 put("country", country)
                 if (name != null) put("name", name)
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
         var host = signUpHost(country)
-        val result =
+        val answer =
             try {
-                post("client.sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
+                post("client.sign_up", body, host) { json.decodeFromString<SignInResponse>(it) }
             } catch (e: FoxLoginError) {
                 val other = e.details["host"] as? String
                 if (e.code != "wrong_region" || other == null) throw e
                 host = hostOverrides[e.details["region"]?.toString()?.uppercase()] ?: other.trimEnd('/')
-                post("client.sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
+                post("client.sign_up", body, host) { json.decodeFromString<SignInResponse>(it) }
             }
-        emailHosts[email.trim().lowercase()] = host
-        return result
+        if (email != null) emailHosts[email.trim().lowercase()] = host
+        if (phone != null) emailHosts["phone:${normalizePhone(phone)}"] = host
+        if (username != null) emailHosts["username:${username.trim().lowercase()}"] = host
+        if (answer.user == null && answer.mfaToken == null && answer.requirementsToken == null) {
+            return SignUpResult(status = answer.status ?: "verification_sent", channel = answer.channel)
+        }
+        val result = interpretSignIn(answer, host)
+        val status =
+            when (result) {
+                is SignInResult.SignedIn -> "signed_in"
+                is SignInResult.MfaRequired -> "mfa_required"
+                is SignInResult.MfaSetupRequired -> "mfa_setup_required"
+                is SignInResult.Requirements -> "requirements"
+            }
+        return SignUpResult(status = status, result = result)
     }
 
-    /** Completes sign-up with the code sent to [email] and stores the resulting session. */
-    public suspend fun verifySignUp(email: String, code: String): SignInResult {
-        val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return completeSignIn("client.sign_up.verify", body, hostForEmail(email))
+    /**
+     * Creates a guest account (`POST /v1/client/sign_up/guest`): no email, phone or password;
+     * the user gets a random username (`guest-…`) and is signed in. Only when the application
+     * has guests on ([IdentifierSettings.guest]); otherwise `403 guest_disabled`.
+     */
+    public suspend fun signUpAsGuest(country: String, name: String? = null): SignInResult {
+        val body =
+            buildJsonObject {
+                put("country", country)
+                if (name != null) put("name", name)
+            }.toString()
+        var host = signUpHost(country)
+        return try {
+            completeSignIn("client.sign_up.guest", body, host)
+        } catch (e: FoxLoginError) {
+            host = wrongRegionHost(e) ?: throw e
+            completeSignIn("client.sign_up.guest", body, host)
+        }
+    }
+
+    /**
+     * Completes sign-up with the [code] sent to [email] or [phone] (or the [identifier] the code
+     * went to) and stores the resulting session. Give exactly one of them.
+     */
+    public suspend fun verifySignUp(
+        email: String? = null,
+        code: String,
+        phone: String? = null,
+        identifier: String? = null,
+    ): SignInResult {
+        val body = buildJsonObject { putChannel(email, phone, identifier); put("code", code) }.toString()
+        return completeSignIn("client.sign_up.verify", body, hostForChannel(email, phone, identifier))
     }
 
     /** Signs in with email and password and stores the resulting session. */
@@ -531,6 +620,24 @@ public open class FoxLoginFrontend(
     }
 
     /**
+     * Passwordless sign-in with what the user typed in the sign-in box
+     * (`POST /v1/client/sign_in/code`): an email gets an emailed code, a phone number an SMS.
+     * Always resolves to `code_sent`. Then [signInWithIdentifierCode].
+     */
+    public suspend fun sendIdentifierSignInCode(identifier: String): CodeSentResult {
+        val body = buildJsonObject { put("identifier", identifier) }.toString()
+        return post("client.sign_in.code", body, hostForIdentifier(identifier), CodeSentResult()) {
+            json.decodeFromString<CodeSentResult>(it)
+        }
+    }
+
+    /** Signs in with the code from [sendIdentifierSignInCode] and stores the resulting session. */
+    public suspend fun signInWithIdentifierCode(identifier: String, code: String): SignInResult {
+        val body = buildJsonObject { put("identifier", identifier); put("code", code) }.toString()
+        return completeSignIn("client.sign_in.code.verify", body, hostForIdentifier(identifier))
+    }
+
+    /**
      * Emails a password reset. When the application resets by link
      * ([AppConfig.passwordReset] `method` `link`), the email links to [redirectUrl] (one of the
      * application's redirect URLs) with a `prt_…` token: read it there and call
@@ -549,6 +656,25 @@ public open class FoxLoginFrontend(
     public suspend fun confirmPasswordReset(email: String, code: String, password: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("code", code); put("password", password) }.toString()
         return completeSignIn("client.password_reset.confirm", body, hostForEmail(email))
+    }
+
+    /**
+     * [startPasswordReset] for what the user typed in the sign-in box: an email works as
+     * before, a phone number gets an SMS code. Always resolves to `code_sent`.
+     */
+    public suspend fun startPasswordResetWithIdentifier(identifier: String, redirectUrl: String? = null): CodeSentResult {
+        val body =
+            buildJsonObject {
+                put("identifier", identifier)
+                if (!redirectUrl.isNullOrEmpty()) put("redirect_url", redirectUrl)
+            }.toString()
+        return post("client.password_reset", body, hostForIdentifier(identifier)) { json.decodeFromString<CodeSentResult>(it) }
+    }
+
+    /** [confirmPasswordReset] with the identifier the code went to. */
+    public suspend fun confirmPasswordResetWithIdentifier(identifier: String, code: String, password: String): SignInResult {
+        val body = buildJsonObject { put("identifier", identifier); put("code", code); put("password", password) }.toString()
+        return completeSignIn("client.password_reset.confirm", body, hostForIdentifier(identifier))
     }
 
     /**
@@ -612,13 +738,34 @@ public open class FoxLoginFrontend(
 
     /**
      * Posts a sign-in-shaped request and interprets the response: either a [Session] (stored,
-     * [SignInResult.SignedIn] returned) or `{"status":"mfa_required"|"mfa_setup_required",
+     * [SignInResult.SignedIn] returned), `{"status":"mfa_required"|"mfa_setup_required",
      * "mfa_token"}` (nothing stored, [SignInResult.MfaRequired] / [SignInResult.MfaSetupRequired]
-     * returned).
+     * returned) or `{"status":"requirements", …}` (nothing stored, [SignInResult.Requirements]).
      */
     internal suspend fun completeSignIn(operation: String, body: String, host: String? = null): SignInResult {
         val at = host ?: entryHost()
         val r = post(operation, body, at) { json.decodeFromString<SignInResponse>(it) }
+        return interpretSignIn(r, at)
+    }
+
+    /** Hosts where requirements tokens were issued (their session's region). */
+    internal val requirementsHosts = ConcurrentHashMap<String, String>()
+
+    /** Turns a sign-in-shaped answer into a [SignInResult]; stores a full session only. */
+    internal suspend fun interpretSignIn(r: SignInResponse, at: String): SignInResult {
+        if (r.status == "requirements" || r.requirementsToken != null) {
+            // A restricted session: never stored as signed in.
+            val token = r.requirementsToken ?: requireNotNull(r.accessToken)
+            val host = r.user?.region?.takeIf { it.isNotEmpty() }?.let { hostOf(it) } ?: at
+            requirementsHosts[token] = host
+            return SignInResult.Requirements(
+                requirements = r.requirements ?: emptyList(),
+                details = r.details ?: RequirementDetails(),
+                requirementsToken = token,
+                expiresIn = r.expiresIn ?: 0,
+                user = r.user,
+            )
+        }
         if (r.status == "mfa_required" || r.status == "mfa_setup_required") {
             val mfaToken = requireNotNull(r.mfaToken)
             mfaHosts[mfaToken] = at
@@ -694,8 +841,15 @@ public open class FoxLoginFrontend(
         }
     }
 
-    /** The signed-in user, fresh from the server, with their profile. */
-    public suspend fun getProfile(): User {
+    /**
+     * The signed-in user, fresh from the server, with their profile. With a [requirementsToken]
+     * (from [SignInResult.Requirements]) the restricted session's user is read instead and
+     * nothing is stored.
+     */
+    public suspend fun getProfile(requirementsToken: String? = null): User {
+        if (requirementsToken != null) {
+            return restricted("client.profile.get", null, requirementsToken) { json.decodeFromString<User>(it) }
+        }
         val token = getToken() ?: throw signedOut()
         val user =
             atAccount("client.profile.get", authHeaders(token), null) {
@@ -706,23 +860,97 @@ public open class FoxLoginFrontend(
     }
 
     /**
+     * Finishes a [SignInResult.Requirements] sign-in once the user has met what it asked for
+     * (`POST /v1/client/requirements/complete` with the [requirementsToken]): signs in and
+     * stores the session, or returns [SignInResult.MfaSetupRequired] or a new
+     * [SignInResult.Requirements] when something is still owed.
+     */
+    public suspend fun completeRequirements(requirementsToken: String): SignInResult {
+        val host = requirementsHosts[requirementsToken] ?: entryHost()
+        val op = resolve("client.requirements.complete")
+        val answer =
+            try {
+                http.send(
+                    "$host${op.path}",
+                    mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $requirementsToken"),
+                    null,
+                    op.method,
+                ) { json.decodeFromString<SignInResponse>(it) }
+            } catch (e: FoxLoginError) {
+                if (e.code != "requirements_pending") throw e
+                // Still owed: the same restricted token keeps working.
+                @Suppress("UNCHECKED_CAST")
+                val list = (e.details["requirements"] as? List<Any?>)?.map { it.toString() } ?: emptyList()
+                val details =
+                    (e.details["details"] as? Map<*, *>)?.let {
+                        runCatching { json.decodeFromJsonElement(RequirementDetails.serializer(), toJsonElement(it)) }.getOrNull()
+                    } ?: RequirementDetails()
+                return SignInResult.Requirements(list, details, requirementsToken, 0)
+            }
+        requirementsHosts.remove(requirementsToken)
+        return interpretSignIn(answer, host)
+    }
+
+    /**
+     * A call with a restricted (requirements) session's [requirementsToken], at the host the
+     * token was issued by. Nothing is stored.
+     */
+    internal suspend fun <T> restricted(
+        operation: String,
+        body: String?,
+        requirementsToken: String,
+        params: Map<String, String> = emptyMap(),
+        emptyValue: T? = null,
+        decode: (String) -> T,
+    ): T {
+        val op = resolve(operation, params)
+        val host = requirementsHosts[requirementsToken] ?: entryHost()
+        return http.send("$host${op.path}", authHeaders(requirementsToken), body, op.method, emptyValue, decode)
+    }
+
+    /**
+     * A call for the signed-in user ([authed]), or for a restricted session when
+     * [requirementsToken] is given ([restricted]).
+     */
+    internal suspend fun <T> bearerCall(
+        operation: String,
+        body: String?,
+        requirementsToken: String? = null,
+        params: Map<String, String> = emptyMap(),
+        emptyValue: T? = null,
+        decode: (String) -> T,
+    ): T =
+        if (requirementsToken != null) restricted(operation, body, requirementsToken, params, emptyValue, decode)
+        else authed(operation, body, emptyValue, params, decode)
+
+    /**
      * The signed-in user changes their own details: [name] and the application's user fields
      * marked "user can edit" in [profile]. Omitted (`null`) arguments are left unchanged; an
      * empty [name] or a `null`/empty field value in [profile] removes the value unless the field
      * is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400) and
-     * `field_taken` (409), with `details["field"]`.
+     * `field_taken` (409), with `details["field"]`. Identifiers (`email`, `phone`, `username`)
+     * can't be changed here (`409 identifier_change_required`): use the identifier change flow
+     * (`app.foxlogin.frontend.identifiers`). With a [requirementsToken] the restricted
+     * session's profile is updated (to fill in `data_required` fields) and nothing is stored.
      *
      * ```kotlin
      * fox.updateProfile(name = "Ece", profile = mapOf("username" to "ece"))
      * ```
      */
-    public suspend fun updateProfile(name: String? = null, profile: Map<String, Any?>? = null): User {
-        val token = getToken() ?: throw signedOut()
+    public suspend fun updateProfile(
+        name: String? = null,
+        profile: Map<String, Any?>? = null,
+        requirementsToken: String? = null,
+    ): User {
         val body =
             buildJsonObject {
                 if (name != null) put("name", name)
                 if (profile != null) put("profile", toJsonElement(profile))
             }.toString()
+        if (requirementsToken != null) {
+            return restricted("client.profile.update", body, requirementsToken) { json.decodeFromString<User>(it) }
+        }
+        val token = getToken() ?: throw signedOut()
         val user =
             atAccount("client.profile.update", authHeaders(token), body) {
                 json.decodeFromString<User>(it)
@@ -745,7 +973,7 @@ public open class FoxLoginFrontend(
     internal fun signedOut(): FoxLoginError =
         FoxLoginError(status = 401, code = "signed_out", message = "Sign in first.", retryable = false)
 
-    private suspend fun updateStoredUser(user: User) {
+    internal suspend fun updateStoredUser(user: User) {
         val current = session ?: return
         val stored = current.copy(user = user)
         session = stored
@@ -924,6 +1152,16 @@ public open class FoxLoginFrontend(
         return Regex("^usr_([a-z]{2})_").find(s.user.id)?.groupValues?.get(1)?.uppercase()
     }
 
+    /** The `req` claim of a JWT (read, not verified): the open requirements; empty when none. */
+    internal fun reqOfToken(token: String): List<String> {
+        val part = token.split('.').getOrNull(1) ?: return emptyList()
+        return runCatching {
+            val claims = json.parseToJsonElement(String(Base64.getUrlDecoder().decode(part.trimEnd('='))))
+            ((claims as? JsonObject)?.get("req") as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        }.getOrNull() ?: emptyList()
+    }
+
     /** The `rgn` claim of a JWT (read, not verified); `null` when it has none. */
     private fun rgnOfToken(token: String): String? {
         val part = token.split('.').getOrNull(1) ?: return null
@@ -940,6 +1178,26 @@ public open class FoxLoginFrontend(
         return hostOverrides[e.details["region"]?.toString()?.uppercase()] ?: other.trimEnd('/')
     }
 
+    internal fun missingIdentifier(): FoxLoginError =
+        FoxLoginError(
+            status = 0,
+            code = "missing_identifier",
+            message = "Give an email, a phone number or a username.",
+        )
+
+    /** Puts the one of [email], [phone] or [identifier] that is given (phone normalised). */
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putChannel(email: String?, phone: String?, identifier: String?) {
+        val given = listOfNotNull(email, phone, identifier).size
+        if (given != 1) {
+            throw FoxLoginError(status = 0, code = "invalid_field", message = "Pass exactly one of email, phone or identifier.")
+        }
+        when {
+            email != null -> put("email", email)
+            phone != null -> put("phone", normalizePhone(phone) ?: throw invalidPhone())
+            else -> put("identifier", identifier)
+        }
+    }
+
     internal fun profileOrThrow(profile: Map<String, Any?>?) {
         val phone = profile?.get("phone")
         if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) throw invalidPhone()
@@ -949,13 +1207,20 @@ public open class FoxLoginFrontend(
     // ---- Sign-up in steps (contract 0.10) ----
 
     /**
-     * Sign-up in steps, step 1: emails a code to [email]. Always resolves to `verification_sent`,
-     * also when the address already has an account. The request goes to the region of
-     * [country] (an ISO 3166-1 alpha-2 code) and follows one `wrong_region` answer. A malformed
-     * [email] throws `invalid_email` (status 0) before anything is sent.
+     * Sign-up in steps, step 1: sends a code to [email] or, by SMS, to [phone] (or to the
+     * [identifier] the user typed). Give exactly one. Always resolves to `verification_sent`,
+     * also when the value already has an account. The request goes to the region of [country]
+     * (an ISO 3166-1 alpha-2 code) and follows one `wrong_region` answer. A malformed [email]
+     * throws `invalid_email`, a [phone] that is not international `invalid_field` (status 0)
+     * before anything is sent.
      */
-    public suspend fun startSignUp(email: String, country: String): StatusResult {
-        if (!isValidEmail(email)) {
+    public suspend fun startSignUp(
+        email: String? = null,
+        country: String,
+        phone: String? = null,
+        identifier: String? = null,
+    ): StatusResult {
+        if (email != null && !isValidEmail(email)) {
             throw FoxLoginError(
                 status = 0,
                 code = "invalid_email",
@@ -963,7 +1228,8 @@ public open class FoxLoginFrontend(
                 details = mapOf("field" to "email"),
             )
         }
-        val body = buildJsonObject { put("email", email); put("country", country) }.toString()
+        if (phone != null && normalizePhone(phone) == null) throw invalidPhone()
+        val body = buildJsonObject { putChannel(email, phone, identifier); put("country", country) }.toString()
         var host = signUpHost(country)
         val result =
             try {
@@ -972,42 +1238,64 @@ public open class FoxLoginFrontend(
                 host = wrongRegionHost(e) ?: throw e
                 postStatus("client.sign_up.start", body, host, "verification_sent")
             }
-        emailHosts[email.trim().lowercase()] = host
+        when {
+            email != null -> emailHosts[email.trim().lowercase()] = host
+            phone != null -> emailHosts["phone:${normalizePhone(phone)}"] = host
+        }
         return result
     }
 
     /**
-     * Step 2 (optional): is the emailed [code] right? Resolves to `code_valid`; the code stays
-     * usable for [completeSignUp]. A wrong code throws [FoxLoginError].
+     * Step 2 (optional): is the [code] right? Resolves to `code_valid`; the code stays usable for
+     * [completeSignUp]. A wrong code throws [FoxLoginError].
      */
-    public suspend fun checkSignUpCode(email: String, code: String): StatusResult {
-        val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return postStatus("client.sign_up.code", body, hostForEmail(email), "code_valid")
+    public suspend fun checkSignUpCode(
+        email: String? = null,
+        code: String,
+        phone: String? = null,
+        identifier: String? = null,
+    ): StatusResult {
+        val body = buildJsonObject { putChannel(email, phone, identifier); put("code", code) }.toString()
+        return postStatus("client.sign_up.code", body, hostForChannel(email, phone, identifier), "code_valid")
     }
 
     /**
-     * Step 3: creates the account with the [code], the [password] and optionally the [name] and
-     * the values of the application's user fields ([profile]), and signs in. A `phone` in
+     * Step 3: creates the account with the [code] sent to [email] / [phone] / [identifier], the
+     * [password] (when the application uses one), optionally a [username], the [name] and the
+     * values of the application's user fields ([profile]), and signs in. A username-only
+     * sign-up gives no email, phone or code but [username] and [country]. A `phone` in
      * [profile] that is not an international number throws `invalid_field` (status 0) before
      * anything is sent.
      */
     public suspend fun completeSignUp(
-        email: String,
-        code: String,
-        password: String,
+        email: String? = null,
+        code: String? = null,
+        password: String? = null,
         name: String? = null,
         profile: Map<String, Any?>? = null,
+        phone: String? = null,
+        identifier: String? = null,
+        username: String? = null,
+        country: String? = null,
     ): SignInResult {
         profileOrThrow(profile)
+        val channel = email != null || phone != null || identifier != null
+        if (!channel && username == null) throw missingIdentifier()
         val body =
             buildJsonObject {
-                put("email", email)
-                put("code", code)
-                put("password", password)
+                if (channel) putChannel(email, phone, identifier)
+                if (code != null) put("code", code)
+                if (password != null) put("password", password)
+                if (username != null) put("username", username)
                 if (name != null) put("name", name)
                 if (profile != null) put("profile", toJsonElement(profile))
+                if (country != null) put("country", country)
             }.toString()
-        return completeSignIn("client.sign_up.complete", body, hostForEmail(email))
+        val host =
+            if (channel) hostForChannel(email, phone, identifier)
+            else if (country != null) signUpHost(country)
+            else entryHost()
+        return completeSignIn("client.sign_up.complete", body, host)
     }
 
     // ---- Password reset by link ----

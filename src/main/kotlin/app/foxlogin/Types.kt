@@ -2,6 +2,7 @@ package app.foxlogin
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
 
 /** An end user of your application. */
@@ -9,8 +10,9 @@ import kotlinx.serialization.json.JsonElement
 public data class User(
     val id: String,
     val region: String,
-    val email: String,
-    @SerialName("email_verified") val emailVerified: Boolean,
+    /** The primary email; `null` when the account has none (phone, username or guest accounts). */
+    val email: String? = null,
+    @SerialName("email_verified") val emailVerified: Boolean = false,
     val name: String? = null,
     val country: String,
     val status: String,
@@ -20,6 +22,17 @@ public data class User(
     @SerialName("last_sign_in_at") val lastSignInAt: String? = null,
     /** Values of the application's user fields (username, phone, custom fields…), or `null`. */
     val profile: Map<String, JsonElement>? = null,
+    /** The primary phone number (E.164); `null` when none. */
+    val phone: String? = null,
+    @SerialName("phone_verified") val phoneVerified: Boolean = false,
+    /** The primary username; `null` when none. */
+    val username: String? = null,
+    /** Every sign-in identifier of the user, when the server sends them; otherwise `null`. */
+    val identifiers: List<Identifier>? = null,
+    /** Whether identifier changes are frozen (an open dispute), when the server sends it. */
+    val frozen: Boolean? = null,
+    /** A pending identifier change (management view), as the server sends it; otherwise `null`. */
+    @SerialName("identifier_change") val identifierChange: JsonElement? = null,
 )
 
 /** An access/refresh token pair returned by sign-in, sign-up verification and refresh. */
@@ -45,9 +58,20 @@ public data class Session(
     public fun toTokenPair(): TokenPair = TokenPair(sessionId, accessToken, refreshToken, tokenType, expiresIn)
 }
 
-/** Response of [FoxLoginClient.signUp]. Always `verification_sent`, also when the address already has an account. */
+/**
+ * Response of [FoxLoginClient.signUp]: `verification_sent` (also when the email or phone already
+ * has an account) with the [channel] the code went to (`email` or `phone`), or, for a
+ * username-only sign-up, the sign-in outcome in [result] ([status] is then `signed_in`,
+ * `mfa_setup_required` or `requirements`).
+ */
 @Serializable
-public data class SignUpResult(val status: String = "verification_sent")
+public data class SignUpResult(
+    val status: String = "verification_sent",
+    /** `email` or `phone` with `verification_sent`; `null` from older servers and for a username-only sign-up. */
+    val channel: String? = null,
+    /** The sign-in outcome of a username-only sign-up (immediate); `null` when a code was sent. */
+    @Transient val result: SignInResult? = null,
+)
 
 /**
  * Response of [FoxLoginClient.sendSignInCode] / [FoxLoginClient.startPasswordReset]. Always
@@ -88,6 +112,23 @@ public sealed class SignInResult {
      * factors the user may set up; empty from older servers.
      */
     public data class MfaSetupRequired(val mfaToken: String, val factors: List<String> = emptyList()) : SignInResult()
+
+    /**
+     * Signed in, but the user still owes something before the session is a full one
+     * ([requirements]: `data_required`, `mfa_setup_required`, `verification_required`; see
+     * [details]). Nothing is stored: [requirementsToken] only works for
+     * [FoxLoginClient.getProfile] / [FoxLoginClient.updateProfile] (with `requirementsToken`),
+     * identifier changes that add or verify a value, and [FoxLoginClient.completeRequirements].
+     * Every other call (and every server verifier) answers `403 requirements_pending`.
+     */
+    public data class Requirements(
+        val requirements: List<String>,
+        val details: RequirementDetails,
+        val requirementsToken: String,
+        val expiresIn: Long,
+        /** The user the session belongs to, when the server sends it. */
+        val user: User? = null,
+    ) : SignInResult()
 }
 
 /** Answer of [FoxLoginClient.setupTotp]: the secret and an `otpauth://` URL to show as a QR code. */
@@ -144,11 +185,23 @@ internal data class SignInResponse(
     @SerialName("refresh_token") val refreshToken: String? = null,
     @SerialName("token_type") val tokenType: String? = null,
     @SerialName("expires_in") val expiresIn: Long? = null,
+    val requirements: List<String>? = null,
+    val details: RequirementDetails? = null,
+    @SerialName("requirements_token") val requirementsToken: String? = null,
+    /** `email` or `phone` with `verification_sent` (sign-up). */
+    val channel: String? = null,
 )
 
-/** Whether a user field is shown at sign-up: [mode] is `off`, `optional` or `required`. */
+/**
+ * Whether a user field is shown at sign-up: [mode] is `off`, `optional` or `required` (`on` is
+ * read as `optional`). `email`, `phone` and `username` are fields too: their mode says whether
+ * the identifier is taken at sign-up.
+ */
 @Serializable
-public data class FieldRule(val mode: String = "off", val editable: Boolean = false)
+public data class FieldRule(val mode: String = "off", val editable: Boolean = false) {
+    /** [mode] with the `on` alias read as `optional`. */
+    val normalizedMode: String get() = if (mode == "on") "optional" else mode
+}
 
 /**
  * An application-defined user field. [type] is `text`, `number`, `date`, `boolean`, `select` or
@@ -162,6 +215,8 @@ public data class CustomField(
     val mode: String = "off",
     val editable: Boolean = false,
     val options: List<String>? = null,
+    /** When the field was turned off (RFC 3339); `null` while it is on or from older servers. */
+    @SerialName("off_since") val offSince: String? = null,
 )
 
 /** Built-in fields keyed by name, and the application's custom fields. */
@@ -271,10 +326,14 @@ public data class AppConfig(
     @SerialName("password_reset") val passwordReset: PasswordResetSettings? = null,
     /** Whether passkeys are on; `null` from older servers. */
     val passkeys: PasskeySettings? = null,
+    /** Which identifiers sign-up takes, guests and the default calling code; `null` from older servers. */
+    val identifiers: IdentifierSettings? = null,
 ) {
-    /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown. */
-    public fun fieldMode(key: String): String =
-        userFields.fields[key]?.mode ?: userFields.custom.firstOrNull { it.key == key }?.mode ?: "off"
+    /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown (`on` reads as `optional`). */
+    public fun fieldMode(key: String): String {
+        val mode = userFields.fields[key]?.mode ?: userFields.custom.firstOrNull { it.key == key }?.mode ?: "off"
+        return if (mode == "on") "optional" else mode
+    }
 }
 
 /**

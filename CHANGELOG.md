@@ -4,6 +4,49 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+### Breaking changes (flexible sign-in identifiers)
+
+- `User.email` is nullable (`String?`, default `null`) and `emailVerified` defaults to `false`:
+  accounts may sign in with a phone number or a username only.
+- `SignInResult` has a new case, `SignInResult.Requirements` (`requirements`, `details`,
+  `requirementsToken`, `expiresIn`, `user`); exhaustive `when` expressions need a branch. Nothing
+  is stored for it.
+- `signUp`, `verifySignUp`, `startSignUp`, `checkSignUpCode` and `completeSignUp` take optional
+  `email` (now `String?`) plus `phone` / `identifier` (and `username`, `country` for
+  `completeSignUp`); named calls keep working. `signUp`'s `password` is optional; it throws
+  `missing_identifier` (status 0) without any identifier. `SignUpResult` gains `channel` and
+  `result` (the sign-in outcome of a username-only sign-up).
+- A session answer whose access token carries a non-empty `req` claim is never stored: the call
+  throws `FoxLoginError` 403 `requirements_pending` with `details["requirements_token"]`.
+- `TokenVerifier.verify` refuses a token with a non-empty `req` claim (403
+  `requirements_pending`).
+
+### Added
+
+- `User.phone`, `phoneVerified`, `username`, `identifiers` (`Identifier`), `frozen`,
+  `identifierChange`; `AppConfig.identifiers` (`IdentifierSettings`: per-kind mode, `guest`,
+  `defaultCallingCode`); `CustomField.offSince`; `FieldRule.normalizedMode` and `fieldMode` read
+  `on` as `optional`.
+- `signUpAsGuest(country)`, `sendIdentifierSignInCode` / `signInWithIdentifierCode`
+  (`/v1/client/sign_in/code`), `startPasswordResetWithIdentifier` /
+  `confirmPasswordResetWithIdentifier`, `locate(identifier = …)`, public
+  `hostForIdentifier(identifier)` (reads phone numbers too) and `identifierKind(typed, cc)`.
+- `completeRequirements(requirementsToken)`; `getProfile` / `updateProfile` take
+  `requirementsToken`.
+- Identifier management (`app.foxlogin.frontend.identifiers`, also `FoxLoginClient` members):
+  `listIdentifiers`, `startIdentifierChange`, `submitIdentifierChangeOldCode`,
+  `identifierChangePasskeyOptions`, `submitIdentifierChangeFactor` (`StrongFactor`),
+  `confirmIdentifierChange`, `resendIdentifierChangeCode`, `cancelIdentifierChange`,
+  `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute`.
+- `SessionClaims.phoneNumber`, `phoneNumberVerified`, `preferredUsername`, `req`.
+- `FoxLoginErrorCodes` constants: `strong_factor_required`, `link_stale`,
+  `requirements_pending`, `identifier_taken`, `identifier_change_required`, `last_identifier`,
+  `required_identifier`, `identifiers_frozen`, `labels_not_allowed`, `guest_disabled`,
+  `missing_identifier`, `plan_limit`, `custom_field_not_deletable`, `invalid_phone`,
+  `invalid_username`.
+- Not in this SDK (no Management API client / secret key): owner identifier endpoints,
+  `setLabels`, `links.verify`, `createUser` identifiers; use a server SDK.
+
 - Frontend and server entry points. `app.foxlogin.frontend.FoxLoginFrontend` is the core app
   client (configuration, sign-up, password and email-code sign-in, password reset, `verifyMfa`,
   tokens, profile, sign-out, `locate` / `checkAvailability` / `checkIp`, discovery, `request`).
