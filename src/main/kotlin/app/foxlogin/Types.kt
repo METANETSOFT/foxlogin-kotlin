@@ -178,6 +178,11 @@ public data class SignInMethods(
     @SerialName("email_code") val emailCode: Boolean = false,
     /** Sign-in by emailed link ([FoxLoginClient.sendMagicLink]). */
     @SerialName("magic_link") val magicLink: Boolean = false,
+    /**
+     * Sign-in with the username instead of the email ([FoxLoginClient.signInWithIdentifier]);
+     * `false` from servers before contract 0.11.
+     */
+    val username: Boolean = false,
 )
 
 /** Whether a sign-in provider is on. */
@@ -241,6 +246,9 @@ public data class Availability(
 /** Answer of `/v1/client/locate`: the region (and its host) where an address signs in. */
 @Serializable
 internal data class LocateResponse(val region: String, val host: String)
+
+/** Answer of [FoxLoginClient.locate]: the region of a user and the host where it signs in. */
+public data class LocateResult(val region: String, val host: String)
 
 /**
  * The public configuration of an application, from [FoxLoginClient.getAppConfig]: which sign-in

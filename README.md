@@ -89,7 +89,22 @@ fox.authState.collect { state ->
 fox.signOut()
 ```
 
-`signIn`, `verifySignUp`, `signInWithCode`, `confirmPasswordReset`, `signInWithSms` and the
+### Sign-in with a username
+
+When the application has username sign-in on (`fox.getAppConfig().signIn.username`), let people
+type their email or username and pass it as the identifier:
+
+```kotlin
+val r = fox.signInWithIdentifier(identifier = "jane", password = "s3cret!") // or "jane@example.com"
+```
+
+It sends `{identifier, password}`. Before signing in the SDK finds the user's region: by
+`username` when the identifier has no `@` and username sign-in is on, else by `email`. A wrong
+or unknown username fails like a wrong password (`401 invalid_credentials`). `signIn(email, password)`
+keeps sending `{email, password}`. To find a user's region yourself:
+`fox.locate(username = "jane")` (or `email =` / `phone =`) returns `LocateResult(region, host)`.
+
+`signIn`, `signInWithIdentifier`, `verifySignUp`, `signInWithCode`, `confirmPasswordReset`, `signInWithSms` and the
 Google calls all return `SignInResult`: `SignedIn` when no second factor is configured,
 `MfaRequired` when the user has TOTP on (nothing is stored until `verifyMfa` succeeds), or
 `MfaSetupRequired` when the application requires 2FA and the user has none yet (nothing is
@@ -561,8 +576,14 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 ## SDK contract
 
 This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at
-version 0.11, and `verifyToken` of the server part (contract 0.10: EdDSA and ML-DSA-44). The
-management API lives in the server SDKs.
+version 0.11 (discovery document, sign-in with an identifier, `locate` by username,
+`sign_in.username`), and `verifyToken` of the server part (EdDSA and ML-DSA-44). The management
+API, including the server-only `tokens.verify` fallback, lives in the server SDKs; local
+`TokenVerifier` stays the way to verify tokens.
+
+An AI agent can open a Fox Login account on its own: it starts with the MCP server at
+`https://api.foxlogin.app/mcp` (tool `create_account`, no key needed). This SDK adds nothing for
+that.
 
 ## License
 

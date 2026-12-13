@@ -232,6 +232,40 @@ operations `applications.create`, `applications.list`, `applications.get`, `user
 `users.get` of the discovery document; every other operation is reached with
 `management.request(operation, …)`.
 
+## Since SDK contract 0.11
+
+All additions; nothing above changes its meaning. Names are the JavaScript ones.
+
+### Client
+
+| Method | HTTP | Notes |
+|---|---|---|
+| `signIn({identifier, password})` | `POST /v1/client/sign_in` body `{identifier, password}` | `identifier` is the email, or the username where the application's `sign_in.username` is on. `signIn({email, password})` keeps working (sends `email`). A wrong or unknown username answers like a wrong password (`401 invalid_credentials`). |
+| `locate({username})` | `POST /v1/client/locate` body `{username}` | Like `{email}` / `{phone}`: the region of that user. SDKs that locate before signing in send `username` when the identifier has no `@` and `sign_in.username` is on. |
+
+`GET /v1/client/app` (`app info`) now has `sign_in.username` (boolean). Expose it where the SDK
+exposes `sign_in`.
+
+### Management client
+
+| Method | HTTP | Notes |
+|---|---|---|
+| `tokens.verify(appId, token)` | `POST /v1/applications/{appId}/tokens/verify` body `{token}` | Server only, scope `users:read`. `{valid: true, alg, claims}` or `401`. Refused with `403 secret_key_in_browser` when the request carries `Origin` or `Sec-Fetch-Site`: never call it from a browser or app. A fallback for platforms that cannot verify an algorithm locally; local `verifyToken` stays the default. It does not check session revocation (same as local verification). |
+| `applications.create({..., token_alg})` | `POST /v1/applications` | `token_alg`: `EdDSA` (default) or `ML-DSA-44`. |
+| `applications.update(appId, {sign_in: {username}})` | `PATCH /v1/applications/{appId}` | Needs the `username` user field on (`400 username_field_off` otherwise). |
+| `organization.claimLink()` | `POST /v1/claim-link` | Organization key only. For an organization an AI agent opened over MCP: `{claim_url}`; `409 already_claimed`, `404 not_agent_account`. |
+
+New error codes SDKs pass through as `FoxLoginError.code` (no special handling needed):
+`required_after_users` (a field cannot newly become required once the application has users),
+`username_field_off`, `secret_key_in_browser`, `already_claimed`, `not_agent_account`,
+`claim_not_found`, `agent_sign_ups_closed`.
+
+### Not in the SDKs
+
+AI agents open accounts with the MCP tool `create_account` (`POST /mcp`, no key); the claim page
+is the dashboard's (`/claim/{token}`). SDKs add nothing for these; READMEs may mention that an
+agent can start with the MCP server at `https://api.foxlogin.app/mcp`.
+
 ## Packaging
 
 - License MIT, README with install + 10-line quick start (client and server), CHANGELOG, CI

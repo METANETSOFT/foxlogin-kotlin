@@ -329,9 +329,49 @@ public class FoxLoginClient(
      * single-region servers fall back to [baseUrl].
      */
     private suspend fun hostForEmail(email: String): String {
-        val k = email.trim().lowercase()
-        emailHosts[k]?.let { return it }
-        val body = buildJsonObject { put("email", email) }.toString()
+        return locatedHost(email.trim().lowercase(), "email", email)
+    }
+
+    /**
+     * The region host of the user with this username (username sign-in); cached like addresses.
+     * Falls back to the entry host like [hostForEmail].
+     */
+    private suspend fun hostForUsername(username: String): String {
+        return locatedHost("username:${username.trim().lowercase()}", "username", username)
+    }
+
+    /**
+     * Host for a sign-in [identifier]: located by `username` when it has no `@` and the
+     * application has username sign-in on ([SignInMethods.username]), else by `email`.
+     */
+    private suspend fun hostForIdentifier(identifier: String): String {
+        if (!identifier.contains('@') && configOrNull()?.signIn?.username == true) return hostForUsername(identifier)
+        return hostForEmail(identifier)
+    }
+
+    /**
+     * The region of a user (`POST /v1/client/locate`), by exactly one of [email], [phone] or
+     * [username]. Fox Login answers without telling whether the account exists. The sign-in
+     * methods locate on their own; this is for apps that route other calls themselves.
+     */
+    public suspend fun locate(email: String? = null, phone: String? = null, username: String? = null): LocateResult {
+        val given = listOfNotNull(email?.let { "email" to it }, phone?.let { "phone" to it }, username?.let { "username" to it })
+        if (given.size != 1) {
+            throw FoxLoginError(status = 0, code = "invalid_field", message = "Pass exactly one of email, phone or username.")
+        }
+        val (field, value) = given.single()
+        val body = buildJsonObject { put(field, value) }.toString()
+        val r = post("client.locate", body) { json.decodeFromString<LocateResponse>(it) }
+        return LocateResult(region = r.region, host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/'))
+    }
+
+    /**
+     * `POST /v1/client/locate` with `{field: value}`, cached under [cacheKey]. Falls back to the
+     * entry host (older, single-region servers) unless the call is rate-limited or the key is bad.
+     */
+    private suspend fun locatedHost(cacheKey: String, field: String, value: String): String {
+        emailHosts[cacheKey]?.let { return it }
+        val body = buildJsonObject { put(field, value) }.toString()
         val r =
             try {
                 post("client.locate", body) { json.decodeFromString<LocateResponse>(it) }
@@ -344,29 +384,13 @@ public class FoxLoginClient(
                 return entryHost()
             }
         val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
-        emailHosts[k] = host
+        emailHosts[cacheKey] = host
         return host
     }
 
     /** The region host of the user with this phone number (SMS sign-in); cached like addresses. */
     private suspend fun hostForPhone(phone: String): String {
-        val k = "phone:${normalizePhone(phone) ?: phone.trim()}"
-        emailHosts[k]?.let { return it }
-        val body = buildJsonObject { put("phone", phone) }.toString()
-        val r =
-            try {
-                post("client.locate", body) { json.decodeFromString<LocateResponse>(it) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: FoxLoginError) {
-                if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
-                return entryHost()
-            } catch (_: Exception) {
-                return entryHost()
-            }
-        val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
-        emailHosts[k] = host
-        return host
+        return locatedHost("phone:${normalizePhone(phone) ?: phone.trim()}", "phone", phone)
     }
 
     /**
@@ -506,6 +530,17 @@ public class FoxLoginClient(
     public suspend fun signIn(email: String, password: String): SignInResult {
         val body = buildJsonObject { put("email", email); put("password", password) }.toString()
         return completeSignIn("client.sign_in", body, hostForEmail(email))
+    }
+
+    /**
+     * Signs in with an [identifier] and password and stores the resulting session, like [signIn].
+     * The identifier is the email, or the username when the application has username sign-in on
+     * ([SignInMethods.username]); it is sent as `{identifier, password}`. A wrong or unknown
+     * username fails like a wrong password (`401 invalid_credentials`).
+     */
+    public suspend fun signInWithIdentifier(identifier: String, password: String): SignInResult {
+        val body = buildJsonObject { put("identifier", identifier); put("password", password) }.toString()
+        return completeSignIn("client.sign_in", body, hostForIdentifier(identifier))
     }
 
     /** Emails a sign-in code. Always resolves to `code_sent`. */

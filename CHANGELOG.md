@@ -4,6 +4,18 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+- SDK contract 0.11, client additions: `signInWithIdentifier(identifier, password)` sends
+  `{identifier, password}` to `POST /v1/client/sign_in`; the identifier is the email, or the
+  username when the application's `sign_in.username` is on. Before signing in, the region is
+  located by `username` when the identifier has no `@` and username sign-in is on, else by
+  `email`. `signIn(email, password)` is unchanged (sends `email`).
+- New `locate(email | phone | username)` (`POST /v1/client/locate`) returning
+  `LocateResult(region, host)`; exactly one field, else `invalid_field`.
+- `SignInMethods.username` (`sign_in.username` of the app info); `false` from older servers.
+- README: AI agents can open an account through the MCP server at
+  `https://api.foxlogin.app/mcp` (tool `create_account`, no key). The management additions of
+  0.11 (`tokens.verify`, `token_alg`, `sign_in.username` on update, `claimLink`) are in the
+  server SDKs; this client SDK has no management client.
 - New server-side `TokenVerifier` (SDK contract 0.10, section 2) for JVM backends: verifies Fox
   Login session tokens signed with **EdDSA** (Ed25519) or **ML-DSA-44** (FIPS 204, RFC 9964;
   JWK `kty: "AKP"`, `alg: "ML-DSA-44"`, `pub`). The key picked by the token's `kid` decides the
