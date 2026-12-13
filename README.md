@@ -511,6 +511,12 @@ is used without updating the package.
   `regionHosts`.
 - A region the document gives a status other than `active` gets no new sign-ups; sessions of
   that region keep working there.
+- `FOXLOGIN_BASE_URL` (environment variable, JVM backends and scripts; Android apps normally
+  leave it unset) names the deployment root where the document is served, e.g.
+  `https://api-staging.foxlogin.app`. When you pass neither `baseUrl` nor `discoveryUrl`, the
+  client reads the document there (region hosts then come from the document) and trusts its
+  host. The value is trimmed, trailing `/` removed, and an empty value means unset. Precedence:
+  `baseUrl` / `discoveryUrl` > `FOXLOGIN_BASE_URL` > built-in hosts.
 
 ```kotlin
 val fox = FoxLoginClient(
@@ -558,6 +564,9 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 - Keys come from `https://api.foxlogin.app/.well-known/jwks.json` (option `jwksUrls`), cached for
   an hour; a token naming an unknown `kid` fetches the set again, at most every 30 seconds.
   `VerifyOptions(keys = mapOf(kid to VerificationKey.ed25519(raw)))` uses fixed keys instead.
+- `VerifyOptions(discoveryUrl = …)`, else the `FOXLOGIN_BASE_URL` environment variable, names
+  a deployment root (e.g. staging): its discovery document's `issuer` and key sets replace the
+  built-in `issuer` and `jwksUrls` unless you set those yourself. Pinned `keys` read no document.
 - Algorithms: **EdDSA** (Ed25519) and **ML-DSA-44** (FIPS 204, RFC 9964: JWK `kty: "AKP"`,
   `alg: "ML-DSA-44"`, key in `pub`; pure ML-DSA with an empty context over
   `base64url(header).base64url(payload)`). The key named by the token's `kid` decides the

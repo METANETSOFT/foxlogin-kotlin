@@ -150,7 +150,7 @@ private data class StoredSession(
  *
  * Hosts and paths are not built in: the client reads the deployment's discovery document
  * (`/.well-known/foxlogin-configuration`, fetched from the entry host on first use, or from
- * [discoveryUrl]) and sends every call where it says, so regions and paths added after this
+ * [discoveryUrl], else from the `FOXLOGIN_BASE_URL` environment variable when set) and sends every call where it says, so regions and paths added after this
  * version are used without an update. A document naming a host outside `foxlogin.app` is
  * refused unless the host is in [allowedHosts] (`"auth.example.com"`, `"http://localhost"`) or
  * is the host of [baseUrl], [discoveryUrl] or a [regionHosts] value. When the document cannot
@@ -191,11 +191,17 @@ public class FoxLoginClient(
 
     private val http = HttpSupport(httpClient)
 
+    /**
+     * `FOXLOGIN_BASE_URL` (JVM backends, scripts) names the deployment root, where the document
+     * is read; region hosts then come from the document. Explicit [baseUrl] / [discoveryUrl] win.
+     */
+    private val envBase: String? = if (baseUrl.isNullOrBlank() && discoveryUrl.isNullOrBlank()) envBaseUrl() else null
+
     internal val discovery: Discovery =
         Discovery(
-            url = discoveryDocumentUrl(discoveryUrl ?: this.baseUrl),
+            url = discoveryDocumentUrl(discoveryUrl ?: envBase ?: this.baseUrl),
             httpClient = httpClient,
-            policy = HostPolicy(allowedHosts + listOfNotNull(explicitBaseUrl, discoveryUrl) + regionHosts.values),
+            policy = HostPolicy(allowedHosts + listOfNotNull(explicitBaseUrl, discoveryUrl, envBase) + regionHosts.values),
             storage = storage,
         )
     private val storageKey: String = "foxlogin:${publishableKey.take(24)}"

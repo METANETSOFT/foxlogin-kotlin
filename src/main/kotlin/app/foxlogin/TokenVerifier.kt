@@ -17,6 +17,7 @@ import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.bouncycastle.crypto.signers.MLDSASigner
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 /** The issuer of Fox Login session tokens. */
 public const val FOXLOGIN_ISSUER: String = "https://api.foxlogin.app"
@@ -77,6 +78,11 @@ public class VerificationKey private constructor(
  * @property keys keys by `kid` to use instead of fetching a key set (tests, pinned keys).
  * @property issuer the expected `iss`.
  * @property algorithm when set (`EdDSA` or `ML-DSA-44`), tokens of the other algorithm are refused.
+ * @property discoveryUrl where to read the discovery document (a deployment root or the document's
+ *   URL); default the `FOXLOGIN_BASE_URL` environment variable. When one of them is set (and no
+ *   [keys] are pinned), the document's issuer and key sets replace the built-in [issuer] and
+ *   [jwksUrls] unless you set those yourself; its host is trusted. When neither is set, or the
+ *   document cannot be read, the built-ins are used.
  */
 public data class VerifyOptions(
     val applicationId: String? = null,
@@ -84,6 +90,7 @@ public data class VerifyOptions(
     val keys: Map<String, VerificationKey>? = null,
     val issuer: String = FOXLOGIN_ISSUER,
     val algorithm: String? = null,
+    val discoveryUrl: String? = null,
 )
 
 /** The claims of a verified Fox Login session token. [raw] holds every claim as sent. */
@@ -122,12 +129,13 @@ public data class SessionClaims(
  * or `jwks_fetch_failed` when no key set could be read.
  */
 public class TokenVerifier(
-    httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = OkHttpClient(),
     private val now: () -> Long = { System.currentTimeMillis() },
 ) {
     private class Cached(val keys: Map<String, VerificationKey>, val fetchedAtMs: Long)
 
     private val http = HttpSupport(httpClient)
+    private val discoveries = ConcurrentHashMap<String, Discovery>()
     private val cache = HashMap<String, Cached>()
     private val lock = Mutex()
 
@@ -156,7 +164,8 @@ public class TokenVerifier(
             throw invalidToken("The application's tokens are signed with $pinned; this token uses $alg.")
         }
 
-        val key = findKey(kid, options)
+        val opts = withDiscovery(options)
+        val key = findKey(kid, opts)
         if (key.algorithm != alg) throw invalidToken("The token's algorithm is not the algorithm of its key.")
 
         val signature = decodePart(parts[2], "signature")
@@ -167,8 +176,8 @@ public class TokenVerifier(
         if (!verified) throw invalidToken("Signature verification failed.")
 
         val payload = parseObject(parts[1], "payload")
-        val claims = checkClaims(payload, options.issuer)
-        if (options.applicationId != null && options.applicationId != claims.app) {
+        val claims = checkClaims(payload, opts.issuer)
+        if (opts.applicationId != null && opts.applicationId != claims.app) {
             throw FoxLoginError(401, "wrong_application", "The token belongs to another application.")
         }
         return claims
@@ -177,6 +186,26 @@ public class TokenVerifier(
     /** Forgets the cached key sets. */
     public suspend fun clearCache() {
         lock.withLock { cache.clear() }
+    }
+
+    /**
+     * [options] with the discovery document's issuer and key sets, when a document source is set
+     * ([VerifyOptions.discoveryUrl], else `FOXLOGIN_BASE_URL`) and the caller left those at their
+     * built-in values. Pinned [VerifyOptions.keys] read no document.
+     */
+    private suspend fun withDiscovery(options: VerifyOptions): VerifyOptions {
+        if (options.keys != null) return options
+        val source = options.discoveryUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: envBaseUrl() ?: return options
+        val discovery =
+            discoveries.getOrPut(source) {
+                Discovery(url = discoveryDocumentUrl(source), httpClient = httpClient, policy = HostPolicy(listOf(source)), storage = null)
+            }
+        val doc = discovery.current() ?: return options
+        val jwks = (doc.jwksUris + doc.regions.values.mapNotNull { it.jwksUri }).distinct()
+        return options.copy(
+            issuer = if (options.issuer == FOXLOGIN_ISSUER) doc.issuer else options.issuer,
+            jwksUrls = if (options.jwksUrls == listOf(FOXLOGIN_JWKS_URL) && jwks.isNotEmpty()) jwks else options.jwksUrls,
+        )
     }
 
     private suspend fun findKey(kid: String, options: VerifyOptions): VerificationKey {

@@ -139,6 +139,30 @@ internal val BUILT_IN_OPERATIONS: Map<String, DiscoveryOperation> =
         op("keys.jwks", "GET", "/.well-known/jwks.json", "management", listOf("region")),
     )
 
+/** The environment variable that names the deployment's root (e.g. staging). */
+public const val FOXLOGIN_BASE_URL_ENV: String = "FOXLOGIN_BASE_URL"
+
+/**
+ * Reads one environment variable. `System.getenv` exists on the JVM and on Android (where it is
+ * normally unset); a platform that refuses it reads as unset. Tests replace it.
+ */
+@Volatile
+internal var readEnvironment: (String) -> String? = { name ->
+    try {
+        System.getenv(name)
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/**
+ * `FOXLOGIN_BASE_URL` from the process environment, trimmed and without trailing slashes; `null`
+ * when unset or empty. It names the deployment's root, where the discovery document is served
+ * (e.g. `https://api-staging.foxlogin.app`). Explicit `baseUrl` / `discoveryUrl` options win over it.
+ */
+public fun envBaseUrl(): String? =
+    readEnvironment(FOXLOGIN_BASE_URL_ENV)?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+
 /** The URL of the document: [url] as is when it names the document's path, else [url] + that path. */
 internal fun discoveryDocumentUrl(url: String): String {
     val trimmed = url.trim().trimEnd('/')

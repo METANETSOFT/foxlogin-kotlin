@@ -4,6 +4,13 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+- `FOXLOGIN_BASE_URL` environment variable (read with `System.getenv`; trimmed, trailing `/`
+  removed, empty = unset): the deployment root where the discovery document is served. With
+  neither `baseUrl` nor `discoveryUrl`, `FoxLoginClient` reads the document there, takes region
+  hosts from it and trusts its host; `TokenVerifier` reads the issuer and key sets from it (new
+  `VerifyOptions.discoveryUrl` sets the same explicitly). Explicit options win, then the
+  variable, then the built-in hosts. `envBaseUrl()` returns the value. This SDK has no
+  Management API client, so there is no admin base to set.
 - SDK contract 0.11, client additions: `signInWithIdentifier(identifier, password)` sends
   `{identifier, password}` to `POST /v1/client/sign_in`; the identifier is the email, or the
   username when the application's `sign_in.username` is on. Before signing in, the region is
