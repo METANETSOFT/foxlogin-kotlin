@@ -929,7 +929,8 @@ public open class FoxLoginFrontend(
      * empty [name] or a `null`/empty field value in [profile] removes the value unless the field
      * is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400) and
      * `field_taken` (409), with `details["field"]`. Identifiers (`email`, `phone`, `username`)
-     * can't be changed here (`409 identifier_change_required`): use the identifier change flow
+     * can't be changed here (`409 identifier_change_2fa_required`, `details["field"]`,
+     * `details["factors"]` and `details["steps"]`): use the identifier change flow
      * (`app.foxlogin.frontend.identifiers`). With a [requirementsToken] the restricted
      * session's profile is updated (to fill in `data_required` fields) and nothing is stored.
      *

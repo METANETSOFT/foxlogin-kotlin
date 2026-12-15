@@ -243,11 +243,14 @@ The signed-in user adds, changes and deletes emails, phone numbers and usernames
 (`app.foxlogin.frontend.identifiers`, or members of `FoxLoginClient`). Every change needs a strong
 factor enrolled (an authenticator app, a passkey or recovery codes; otherwise
 `403 strong_factor_required` with `details["factors"]`); SMS and email codes never count as one.
+Email or phone add / change: step `factor`, then `new_code` (the code sent to the new value);
+delete or username: `factor` only. No code goes to the old value. Exempt (`new_code` only, nothing
+for a username): the first email or phone of an account with no verified channel, or a kind the
+application requires and the account lacks.
 
 ```kotlin
 val mine = fox.listIdentifiers() // identifiers, factors (totp, passkey, recoveryCodes), frozen
 val change = fox.startIdentifierChange(action = "change", kind = "email", identifierId = "idn_…", value = "new@example.com")
-fox.submitIdentifierChangeOldCode(change.id, code = "111111")          // step old_code
 fox.submitIdentifierChangeFactor(change.id, StrongFactor(totp = "222222")) // step factor
 fox.confirmIdentifierChange(change.id, code = "333333")                // code sent to the new value
 // also: resendIdentifierChangeCode, cancelIdentifierChange, makeIdentifierPrimary,
@@ -255,7 +258,14 @@ fox.confirmIdentifierChange(change.id, code = "333333")                // code s
 // notice link, restoreIdentifierDispute(disputeId, StrongFactor(...))
 ```
 
-`updateProfile` no longer changes identifiers (`409 identifier_change_required`).
+`submitIdentifierChangeOldCode` is deprecated: only changes started before 2026-12-15 carry an
+`old_code` step.
+
+`updateProfile` no longer changes identifiers: `409 identifier_change_2fa_required`
+(`FoxLoginErrorCodes.IDENTIFIER_CHANGE_2FA_REQUIRED`) with `details["field"]`,
+`details["factors"]` (the strong factors the account has; empty means set one up first) and
+`details["steps"]` (`factor`, `new_code`). `identifier_change_required` (409) is the Management
+API code: an application owner changes identifiers directly, without codes or 2FA.
 
 ### Where users are stored
 

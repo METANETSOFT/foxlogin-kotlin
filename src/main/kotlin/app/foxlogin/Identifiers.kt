@@ -71,14 +71,18 @@ public data class IdentifierList(
     val frozen: Boolean = false,
 )
 
-/** One step of an [IdentifierChange]: `old_code`, `factor` or `new_code`, and whether it is [done]. */
+/**
+ * One step of an [IdentifierChange]: `factor` or `new_code`, and whether it is [done]. `old_code`
+ * appears only on legacy changes started before 2026-12-15.
+ */
 @Serializable
 public data class IdentifierChangeStep(val step: String, val done: Boolean = false)
 
 /**
  * A pending identifier change from [FoxLoginClient.startIdentifierChange]: [steps] lists what
- * is still owed (codes to the old and new value, a strong factor), [factors] the strong factors
- * the user may use for the `factor` step (`totp`, `passkey`, `recovery_code`).
+ * is still owed (a strong factor, then for an email or phone the code to the new value),
+ * [factors] the strong factors the user may use for the `factor` step (`totp`, `passkey`,
+ * `recovery_code`).
  */
 @Serializable
 public data class IdentifierChange(
@@ -131,8 +135,20 @@ public object FoxLoginErrorCodes {
     /** 409: the value belongs to another account. */
     public const val IDENTIFIER_TAKEN: String = "identifier_taken"
 
-    /** 409: identifiers can't be changed with a profile update; use the identifier change flow. */
+    /**
+     * 409 (Management API, `PATCH /v1/applications/{app}/users/{user}`): identifiers change
+     * through the owner identifier endpoints, not a user update. The end-user profile update
+     * answers [IDENTIFIER_CHANGE_2FA_REQUIRED] instead.
+     */
     public const val IDENTIFIER_CHANGE_REQUIRED: String = "identifier_change_required"
+
+    /**
+     * 409 (end-user `updateProfile`): an email, phone or username changes through the identifier
+     * change flow with a strong second factor. `details["field"]` (`email`, `phone`, `username`),
+     * `details["factors"]` (the strong factors the account has; empty means set one up first) and
+     * `details["steps"]` (`factor`, `new_code`).
+     */
+    public const val IDENTIFIER_CHANGE_2FA_REQUIRED: String = "identifier_change_2fa_required"
 
     /** 409: the account's last identifier can't be removed. */
     public const val LAST_IDENTIFIER: String = "last_identifier"
