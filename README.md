@@ -736,6 +736,54 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 - Verification needs no secret: it uses only public keys. Secret keys (`sk_live_…`) and
   organization API keys (`fk_live_…`) are server-only; never ship them in an Android app.
 
+### Ktor server: `foxlogin-ktor`
+
+A separate artifact. `foxlogin-kotlin` itself has no Ktor dependency, so Android apps and other
+JVM code that do not run a Ktor server never compile or ship any of it. Built locally with
+`mvn -f pom-modules.xml install`, the coordinates are `app.foxlogin:foxlogin-ktor:0.11.0-beta.1`;
+the application brings Ktor 3 (`io.ktor:ktor-server-auth`).
+
+```kotlin
+import app.foxlogin.ktor.FOXLOGIN_AUTH
+import app.foxlogin.ktor.foxLogin
+import app.foxlogin.ktor.foxUser
+import app.foxlogin.ktor.requireFoxLabel
+import app.foxlogin.ktor.requireFreshFoxAuth
+
+install(Authentication) {
+    foxLogin { applicationId = "app_…" }
+}
+routing {
+    authenticate(FOXLOGIN_AUTH) {
+        get("/api/me") { call.respond(mapOf("id" to call.foxUser!!.sub)) }
+        requireFoxLabel("role", "admin", "owner") {
+            delete("/api/stores/{id}") { /* … */ }
+        }
+        requireFreshFoxAuth(maxAgeSeconds = 300, mfa = true) {
+            post("/api/payouts") { /* … */ }
+        }
+    }
+    authenticate(FOXLOGIN_AUTH, optional = true) {
+        get("/") { call.respondText(if (call.foxUser != null) "hi" else "sign in") }
+    }
+}
+```
+
+- The token is read from `Authorization: Bearer …`, else from the `foxlogin_token` cookie
+  (`cookieName = null` reads the header only). Without a valid token the answer is `401` and
+  `{"error": {"code": "signed_out" | "invalid_token" | "wrong_application", "message": …}}`
+  (`403 requirements_pending` for a restricted token); `requireFoxLabel` answers `403 forbidden`
+  and `requireFreshFoxAuth` `403 step_up_required`, the same answers as the other Fox Login SDKs.
+- `applicationId` is required (installing fails without it), unless `multiApp = true` for a
+  backend that serves several of your own applications and checks `SessionClaims.app` itself.
+  `verifyOptions = VerifyOptions(…)` sets the rest (discovery URL, pinned keys, algorithm).
+- `call.foxUser` is the verified `SessionClaims` (the principal); `call.foxLoginError` says why a
+  call has none. `requireFox { check = { it.labels[…] … } }` takes your own rule.
+
+Jetpack Compose helpers are not part of this SDK: the frontend client is plain Kotlin
+(coroutines), so Compose apps call it from a `ViewModel` directly. Compose helpers would have to be
+a separate Android (Gradle) module so that JVM and server users never build them; there is none yet.
+
 ## SDK contract
 
 This SDK implements the client parts of [Fox Login's cross-SDK contract](SDK-SPEC.md) at

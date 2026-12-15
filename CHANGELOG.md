@@ -4,6 +4,21 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+### New module: `foxlogin-ktor`
+
+Ktor server integration as a separate artifact (`foxlogin-ktor/`, built together with the SDK by
+`pom-modules.xml`), so `foxlogin-kotlin` keeps no Ktor dependency.
+
+- `install(Authentication) { foxLogin { applicationId = "app_…" } }`: an authentication provider
+  that reads the token from `Authorization: Bearer` or the `foxlogin_token` cookie, verifies it
+  and sets the `SessionClaims` principal (`call.foxUser`); challenges answer
+  `401 {"error": {"code", "message"}}` (`403 requirements_pending` for a restricted token).
+  `applicationId` is required unless `multiApp` is set.
+- Route checks for `authenticate(FOXLOGIN_AUTH)` blocks: `requireFoxLabel` (403 `forbidden`),
+  `requireFreshFoxAuth` (403 `step_up_required`) and `requireFox { … }`.
+- No Jetpack Compose module: it would need a separate Android Gradle module; documented in the
+  README instead.
+
 ### Security fix (fox-operations#3960): mandatory application id / audience
 
 - `TokenVerifier.verify` now requires `VerifyOptions.applicationId` by default. Every
