@@ -4,6 +4,52 @@ All notable changes to the Fox Login Kotlin SDK are documented here.
 
 ## Unreleased
 
+### Unverified social email, linked social accounts, Apple native-only
+
+- A provider email the provider has not verified now asks for an email code instead of failing:
+  `handleRedirect` returns `RedirectResult.EmailCodeRequired(ticket, region)` for
+  `fox_status=email_code_required`, and `signInWithIdToken` returns
+  `NativeSignInResult.EmailCodeRequired(ticket, region)`. `startSocialEmailCode(ticket, region)`
+  (`POST /v1/client/oauth/email_code/start`, operation `client.oauth.email_code.start`) sends the
+  code and returns `SocialEmailCodeSent(status, email)`; `finishSocialEmailCode(ticket, code,
+  country, region)` (`POST /v1/client/oauth/email_code`, operation `client.oauth.email_code`)
+  returns a `NativeSignInResult` (`Completed`, `CountryRequired` or `LinkRequired`). Both go to
+  the region named by `fox_region`. `GoogleRedirect.emailCodeRequired` / `.socialLinkReady`.
+- Signed-in social account linking (operations `client.social_accounts.*`):
+  `listSocialAccounts()`, `startSocialLink(provider, redirectUri, state)` (`SocialLinkStart(url,
+  expiresIn)`), `finishSocialLink(ticket)` for the `RedirectResult.SocialLinkReady` return
+  (`fox_status=social_link_ready`), `linkSocialNative(provider, idToken, nonce)` and
+  `unlinkSocialAccount(provider)`. They use the session's access token; all but the list need a
+  recent sign-in (`reauthentication_required`).
+- `ProviderState.nativeOnly` (`providers.apple.native_only`): Apple works only through native
+  sign-in; hide the browser Apple button.
+- `FoxLoginErrorCodes`: `USERNAME_RESERVED`, `SOCIAL_ACCOUNT_IN_USE`, `LAST_SIGN_IN_METHOD`,
+  `APPLE_NATIVE_ONLY`, `EMAIL_CODE_REQUIRED`. `fox_error=social_account_in_use` is not retryable.
+- `GoogleRedirect.countryRequired` is now `true` only for `fox_status=country_required`.
+
+### Removed: guest sign-up
+
+- **Breaking**: `signUpAsGuest(country, name)` is gone (the server no longer has
+  `POST /v1/client/sign_up/guest`, operation `client.sign_up.guest`), and so are
+  `IdentifierSettings.guest` and `FoxLoginErrorCodes.GUEST_DISABLED` (`guest_disabled`). A guest
+  is now an ordinary username account your server creates with the secret key through the
+  Management API `users.create` (`POST /v1/applications/{app_id}/users`, body
+  `{username, password, country}`, no email or phone); the app then signs in with
+  `signInWithIdentifier(identifier = username, password = ...)`. An `identifiers.guest` key from
+  older servers is ignored, and `"guest"` stays a readable `Identifier.source` of older accounts.
+
+### Native sign-in (Google account sheet, Sign in with Apple)
+
+- `signInWithIdToken(provider, idToken, nonce, country, profile, name)` on `FoxLoginFrontend`
+  and `FoxLoginClient` (`POST /v1/client/oauth/native`, operation `client.oauth.native`):
+  signs in with a Google ID token from Credential Manager's account sheet
+  (`GetGoogleIdOption` / `GetSignInWithGoogleOption`), or an Apple identity token, without a
+  browser. Returns `NativeSignInResult.Completed` (the usual `SignInResult`),
+  `CountryRequired` (finish with `completeGoogleSignUp`) or `LinkRequired` (ticket, region).
+- `NativeNonce.create()` (`raw` for Fox Login, `hashed` = SHA-256 hex for the provider) and
+  `NativeNonce.sha256Hex`. The SDK adds no Play Services dependency: the app calls
+  Credential Manager itself.
+
 ### Security fix (fox-operations#3960): mandatory application id / audience
 
 - `TokenVerifier.verify` now requires `VerifyOptions.applicationId` by default. Every

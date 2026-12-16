@@ -29,8 +29,8 @@ import kotlin.test.assertTrue
 
 /**
  * Flexible sign-in identifiers: nullable email, phone and username on the user, the
- * `requirements` sign-in outcome (never stored as signed in), sign-up by phone / username /
- * guest, identifier codes, identifier changes, the `req` claim and the new error codes.
+ * `requirements` sign-in outcome (never stored as signed in), sign-up by phone / username,
+ * identifier codes, identifier changes, the `req` claim and the new error codes.
  */
 class FlexibleIdentifiersTest {
     private data class Call(val method: String, val path: String, val body: String, val auth: String?) {
@@ -124,7 +124,7 @@ class FlexibleIdentifiersTest {
         runTest {
             val cfg = client { null }.getAppConfig()
             val ids = cfg.identifiers!!
-            assertTrue(ids.guest)
+            // The old server's `guest` key in the fixture is ignored.
             assertEquals("90", ids.defaultCallingCode)
             assertEquals("required", ids.username)
             assertEquals("optional", cfg.fieldMode("email"))
@@ -232,28 +232,6 @@ class FlexibleIdentifiersTest {
             assertEquals("usr_eu_2", fox.currentUser()?.id)
             val e = assertFailsWith<FoxLoginError> { fox.signUp(password = "pw", country = "TR") }
             assertEquals(FoxLoginErrorCodes.MISSING_IDENTIFIER, e.code)
-        }
-
-    @Test
-    fun `guest sign-up and guest_disabled`() =
-        runTest {
-            var enabled = true
-            val fox =
-                client { c ->
-                    if (c.path != "/v1/client/sign_up/guest") {
-                        null
-                    } else if (enabled) {
-                        200 to session()
-                    } else {
-                        403 to """{"error":{"code":"guest_disabled","message":"no guests"}}"""
-                    }
-                }
-            assertIs<SignInResult.SignedIn>(fox.signUpAsGuest("TR"))
-            assertEquals("TR", calls.last().json()["country"]!!.jsonPrimitive.content)
-            enabled = false
-            val e = assertFailsWith<FoxLoginError> { fox.signUpAsGuest("TR") }
-            assertEquals(FoxLoginErrorCodes.GUEST_DISABLED, e.code)
-            assertEquals(403, e.status)
         }
 
     @Test

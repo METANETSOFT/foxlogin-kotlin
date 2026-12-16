@@ -29,6 +29,7 @@ import app.foxlogin.frontend.mfa.sendMfaSmsCode
 import app.foxlogin.frontend.mfa.sendSmsMfaCode
 import app.foxlogin.frontend.mfa.setupSmsMfa
 import app.foxlogin.frontend.mfa.setupTotp
+import app.foxlogin.frontend.mfa.changePassword
 import app.foxlogin.frontend.mfa.stepUp
 import app.foxlogin.frontend.passkeys.deletePasskey
 import app.foxlogin.frontend.passkeys.finishPasskeyMfa
@@ -39,12 +40,23 @@ import app.foxlogin.frontend.passkeys.renamePasskey
 import app.foxlogin.frontend.passkeys.startPasskeyMfa
 import app.foxlogin.frontend.passkeys.startPasskeyRegistration
 import app.foxlogin.frontend.passkeys.startPasskeySignIn
+import app.foxlogin.frontend.passkeys.startPasskeyStepUp
+import app.foxlogin.frontend.passkeys.stepUpWithPasskey
 import app.foxlogin.frontend.sms.sendSmsCode
 import app.foxlogin.frontend.sms.signInWithSms
 import app.foxlogin.frontend.social.completeGoogleSignUp
 import app.foxlogin.frontend.social.exchangeGoogleCode
 import app.foxlogin.frontend.social.googleSignInUrl
 import app.foxlogin.frontend.social.oauthSignInUrl
+import app.foxlogin.frontend.social.NativeSignInResult
+import app.foxlogin.frontend.social.signInWithIdToken
+import app.foxlogin.frontend.social.finishSocialEmailCode
+import app.foxlogin.frontend.social.finishSocialLink
+import app.foxlogin.frontend.social.linkSocialNative
+import app.foxlogin.frontend.social.listSocialAccounts
+import app.foxlogin.frontend.social.startSocialEmailCode
+import app.foxlogin.frontend.social.startSocialLink
+import app.foxlogin.frontend.social.unlinkSocialAccount
 import kotlinx.serialization.json.JsonElement
 import okhttp3.OkHttpClient
 import app.foxlogin.frontend.hosted.createPkce as hostedCreatePkce
@@ -164,6 +176,63 @@ public class FoxLoginClient(
         profile: Map<String, Any?>? = null,
     ): SignInResult = core.completeGoogleSignUp(ticket, country, profile)
 
+    /**
+     * Native sign-in with an ID token from the device: Google from Android's Credential Manager
+     * bottom sheet, or Apple's identity token. [nonce] is `NativeNonce.raw`; its hash went to the
+     * provider. See `app.foxlogin.frontend.social.signInWithIdToken`.
+     */
+    public suspend fun signInWithIdToken(
+        provider: String,
+        idToken: String,
+        nonce: String,
+        country: String? = null,
+        profile: Map<String, Any?>? = null,
+        name: String? = null,
+    ): NativeSignInResult = core.signInWithIdToken(provider, idToken, nonce, country, profile, name)
+
+    /**
+     * The provider did not verify the email ([RedirectResult.EmailCodeRequired],
+     * [NativeSignInResult.EmailCodeRequired]): emails a 6-digit code to that address. Pass
+     * `fox_region` as [region]. Returns `code_sent` with the masked address.
+     */
+    public suspend fun startSocialEmailCode(ticket: String, region: String? = null): SocialEmailCodeSent =
+        core.startSocialEmailCode(ticket, region)
+
+    /**
+     * Finishes `email_code_required` with the emailed [code]: signed in (or a second factor),
+     * [NativeSignInResult.CountryRequired] or [NativeSignInResult.LinkRequired]. Wrong code:
+     * `invalid_code`.
+     */
+    public suspend fun finishSocialEmailCode(
+        ticket: String,
+        code: String,
+        country: String? = null,
+        region: String? = null,
+    ): NativeSignInResult = core.finishSocialEmailCode(ticket, code, country, region)
+
+    // ---- Social accounts of the signed-in user (app.foxlogin.frontend.social) ----
+
+    /** The social accounts linked to the signed-in user. */
+    public suspend fun listSocialAccounts(): List<SocialAccount> = core.listSocialAccounts()
+
+    /**
+     * Starts linking a [provider] account to the signed-in user: open the returned URL in a
+     * browser; the return ([RedirectResult.SocialLinkReady]) goes to [finishSocialLink]. Needs a
+     * recent sign-in (`reauthentication_required`).
+     */
+    public suspend fun startSocialLink(provider: String, redirectUri: String, state: String? = null): SocialLinkStart =
+        core.startSocialLink(provider, redirectUri, state)
+
+    /** Finishes a link with the ticket of [RedirectResult.SocialLinkReady]; returns the linked account. */
+    public suspend fun finishSocialLink(ticket: String): SocialAccount = core.finishSocialLink(ticket)
+
+    /** Links a Google or Apple account to the signed-in user with an ID token from the device. */
+    public suspend fun linkSocialNative(provider: String, idToken: String, nonce: String): SocialAccount =
+        core.linkSocialNative(provider, idToken, nonce)
+
+    /** Unlinks the signed-in user's [provider] account (`last_sign_in_method` when it is the only way in). */
+    public suspend fun unlinkSocialAccount(provider: String): Unit = core.unlinkSocialAccount(provider)
+
     // ---- Two-factor and step-up (app.foxlogin.frontend.mfa) ----
 
     /**
@@ -202,9 +271,19 @@ public class FoxLoginClient(
 
     /**
      * The signed-in user confirms it is them, with their [password] or a second-factor [code]
-     * (give exactly one); the stored access token is replaced with a fresh one.
+     * (give exactly one; [factor] `"sms"`, `"email"` or `"recovery_code"` names the code's kind);
+     * the stored access token is replaced with a fresh one.
      */
-    public suspend fun stepUp(password: String? = null, code: String? = null): StepUpResult = core.stepUp(password, code)
+    public suspend fun stepUp(password: String? = null, code: String? = null, factor: String? = null): StepUpResult =
+        core.stepUp(password, code, factor)
+
+    /**
+     * The signed-in user changes their password. With a second factor on the account, one of
+     * them must have been passed in the last 10 minutes ([stepUp], [stepUpWithPasskey]),
+     * otherwise `reauthentication_required` (403). Returns how many other sessions ended.
+     */
+    public suspend fun changePassword(currentPassword: String? = null, newPassword: String): Int =
+        core.changePassword(currentPassword, newPassword)
 
     // ---- Invitations (app.foxlogin.frontend.invitations) ----
 
@@ -275,6 +354,17 @@ public class FoxLoginClient(
     /** [finishPasskeyMfa] with the credential as JSON text. */
     public suspend fun finishPasskeyMfa(mfaToken: String, passkeyToken: String, credentialJson: String): User =
         core.finishPasskeyMfa(mfaToken, passkeyToken, credentialJson)
+
+    /** Step-up with a passkey, step 1: the request options with the signed-in user's passkeys. */
+    public suspend fun startPasskeyStepUp(): PasskeyChallenge = core.startPasskeyStepUp()
+
+    /** Step 2: the authenticator's answer; the stored access token is replaced with a fresh one. */
+    public suspend fun stepUpWithPasskey(passkeyToken: String, credential: JsonElement): StepUpResult =
+        core.stepUpWithPasskey(passkeyToken, credential)
+
+    /** [stepUpWithPasskey] with the credential as JSON text. */
+    public suspend fun stepUpWithPasskey(passkeyToken: String, credentialJson: String): StepUpResult =
+        core.stepUpWithPasskey(passkeyToken, credentialJson)
 
     // ---- Sign-in identifiers (app.foxlogin.frontend.identifiers) ----
 

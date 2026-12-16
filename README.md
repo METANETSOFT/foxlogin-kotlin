@@ -178,7 +178,7 @@ refreshes in parallel would be detected as reuse and end the session).
 
 An application decides which identifiers people sign up and sign in with
 (`fox.getAppConfig().identifiers`: `email`, `phone`, `username` each `off` / `optional` /
-`required`, `guest`, `defaultCallingCode`). A user may have no email: `User.email` is nullable,
+`required`, `defaultCallingCode`). A user may have no email: `User.email` is nullable,
 and `User.phone`, `phoneVerified`, `username` and `identifiers` (each `Identifier` with `kind`,
 `value`, `verified`, `primary`, `source`, `state`) tell the rest.
 
@@ -190,9 +190,6 @@ fox.verifySignUp(phone = "+905321234567", code = "123456")
 
 // Username only: the account is created at once; r.result is the SignInResult.
 val u = fox.signUp(username = "jane", password = "s3cret!", country = "TR")
-
-// Guest accounts (when the application has them on; else 403 guest_disabled):
-fox.signUpAsGuest(country = "TR") // the user gets a random username, guest-…
 
 // Sign in with whatever was typed in one box (email, +phone, national number, username):
 fox.signInWithIdentifier(identifier = "0532 123 45 67", password = "s3cret!")
@@ -416,6 +413,8 @@ when (val r = fox.handleRedirect(intent.data.toString(), expectedState = state))
     is RedirectResult.Completed -> show(r.result)      // SignedIn, MfaRequired or MfaSetupRequired
     is RedirectResult.CountryRequired -> fox.completeGoogleSignUp(ticket = r.ticket, country = "TR")
     is RedirectResult.ProfileRequired -> fox.completeGoogleSignUp(r.ticket, r.country ?: "TR", mapOf("username" to "ada"))
+    is RedirectResult.EmailCodeRequired -> askForEmailCode(r.ticket, r.region) // see below
+    is RedirectResult.SocialLinkReady -> fox.finishSocialLink(r.ticket)        // see "Linked social accounts"
 }
 ```
 
@@ -424,6 +423,43 @@ when (val r = fox.handleRedirect(intent.data.toString(), expectedState = state))
 `invalid_state` for a different `state`. A magic link is not state-checked: it may be opened on
 another device than the one that asked for it. `parseGoogleRedirect` still only reads the URL
 (`GoogleRedirect.magicToken` for a magic link, then `signInWithMagicLink(token, region)`).
+
+When the provider gives an email it has not verified (and no account is linked to that provider
+account yet), the return is `RedirectResult.EmailCodeRequired` (native sign-in:
+`NativeSignInResult.EmailCodeRequired`). A 6-digit code goes to that address first; the ticket
+lives 15 minutes:
+
+```kotlin
+val sent = fox.startSocialEmailCode(ticket = r.ticket, region = r.region) // email = "e•••@anka.io"
+when (val done = fox.finishSocialEmailCode(ticket = r.ticket, code = "123456", country = "TR", region = r.region)) {
+    is NativeSignInResult.Completed -> show(done.result)          // signed in (an existing account is linked) or 2FA
+    is NativeSignInResult.CountryRequired -> fox.completeGoogleSignUp(done.ticket, country = "TR")
+    is NativeSignInResult.LinkRequired -> Unit                    // the account lives in done.region
+    is NativeSignInResult.EmailCodeRequired -> Unit               // not answered here
+}
+```
+
+A wrong or expired code (or ticket) throws `invalid_code`; at most 3 codes per ticket
+(`rate_limited`). `getAppConfig().providers.apple.nativeOnly` is `true` when Apple works only
+through native sign-in: hide the browser Apple button then (`apple_native_only` otherwise).
+
+### Linked social accounts
+
+A signed-in user can link and unlink social accounts. Every call except the list needs a recent
+sign-in: `reauthentication_required` (403, `details["factors"]`) means step up first
+(`stepUp`, `stepUpWithPasskey`) and call again.
+
+```kotlin
+fox.listSocialAccounts()                       // [SocialAccount(provider, email, linkedAt, lastUsedAt)]
+val start = fox.startSocialLink(provider = "github", redirectUri = "myapp://auth", state = state)
+openCustomTab(start.url)                       // comes back as RedirectResult.SocialLinkReady
+fox.finishSocialLink(ticket)                   // the linked SocialAccount
+fox.linkSocialNative(provider = "google", idToken = idToken, nonce = nonce.raw) // without a browser
+fox.unlinkSocialAccount("github")
+```
+
+`social_account_in_use` (409) means that provider account belongs to another user;
+`last_sign_in_method` (409) that it is the account's only way to sign in.
 
 ### Sign-up in steps
 
@@ -490,7 +526,17 @@ fox.removeSmsMfa(code = "654321")
 ### Passkeys
 
 This SDK has no WebAuthn prompt of its own. Hand `PasskeyChallenge.optionsJson` to the platform
-(on Android, Credential Manager) and pass the JSON it returns:
+(on Android, Credential Manager) and pass the JSON it returns. `optionsJson` is the inner
+`publicKey` object Credential Manager expects; `options` / `fullOptionsJson` keep the server's
+`{"publicKey": …}` wrapper (for a WebView's `navigator.credentials`), and `rpId` is the passkey
+domain.
+
+Allow the app first: in the dashboard (Login settings › Passkeys › In Android and Apple apps) add
+the package name and the SHA-256 fingerprints of its signing certificates
+(`passkeys.android_apps`), and publish the `https://<rp_id>/.well-known/assetlinks.json` that
+`GET /v1/applications/{app_id}/passkeys/app-links` gives. Until then Fox Login refuses the app's
+answers with `passkey_origin_mismatch` (Credential Manager signs with
+`android:apk-key-hash:<certificate hash>`, not a web origin).
 
 ```kotlin
 // Add a passkey (signed in):
@@ -617,8 +663,8 @@ try {
 `FoxLoginErrorCodes` names the identifier codes: `STRONG_FACTOR_REQUIRED` (403,
 `details["factors"]`), `LINK_STALE` (410), `REQUIREMENTS_PENDING` (403), `IDENTIFIER_TAKEN`,
 `IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER` (409),
-`IDENTIFIERS_FROZEN` (423), `LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER` (400), `GUEST_DISABLED`
-(403), `PLAN_LIMIT` (402), `CUSTOM_FIELD_NOT_DELETABLE` (422), `INVALID_PHONE`,
+`IDENTIFIERS_FROZEN` (423), `LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER` (400), `PLAN_LIMIT`
+(402), `CUSTOM_FIELD_NOT_DELETABLE` (422), `INVALID_PHONE`,
 `INVALID_USERNAME`.
 
 ## Region

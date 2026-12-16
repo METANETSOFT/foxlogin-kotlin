@@ -557,26 +557,6 @@ public open class FoxLoginFrontend(
     }
 
     /**
-     * Creates a guest account (`POST /v1/client/sign_up/guest`): no email, phone or password;
-     * the user gets a random username (`guest-…`) and is signed in. Only when the application
-     * has guests on ([IdentifierSettings.guest]); otherwise `403 guest_disabled`.
-     */
-    public suspend fun signUpAsGuest(country: String, name: String? = null): SignInResult {
-        val body =
-            buildJsonObject {
-                put("country", country)
-                if (name != null) put("name", name)
-            }.toString()
-        var host = signUpHost(country)
-        return try {
-            completeSignIn("client.sign_up.guest", body, host)
-        } catch (e: FoxLoginError) {
-            host = wrongRegionHost(e) ?: throw e
-            completeSignIn("client.sign_up.guest", body, host)
-        }
-    }
-
-    /**
      * Completes sign-up with the [code] sent to [email] or [phone] (or the [identifier] the code
      * went to) and stores the resulting session. Give exactly one of them.
      */

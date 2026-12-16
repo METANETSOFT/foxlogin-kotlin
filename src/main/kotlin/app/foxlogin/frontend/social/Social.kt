@@ -4,9 +4,15 @@ import app.foxlogin.FoxLoginError
 import app.foxlogin.GoogleRedirect
 import app.foxlogin.RedirectResult
 import app.foxlogin.SignInResult
+import app.foxlogin.SocialAccount
+import app.foxlogin.SocialAccountList
+import app.foxlogin.SocialEmailCodeSent
+import app.foxlogin.SocialLinkStart
 import app.foxlogin.frontend.FoxLoginFrontend
 import app.foxlogin.normalizePhone
 import app.foxlogin.toJsonElement
+import app.foxlogin.json
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -55,6 +61,14 @@ public fun parseGoogleRedirect(url: String, expectedState: String? = null): Goog
     q["fox_error"]?.let { return GoogleRedirect(error = it, state = q["state"]) }
     if (q["fox_status"] == "country_required") {
         return GoogleRedirect(ticket = q["fox_ticket"] ?: "", state = q["state"], status = "country_required")
+    }
+    if (q["fox_status"] == "email_code_required" || q["fox_status"] == "social_link_ready") {
+        return GoogleRedirect(
+            ticket = q["fox_ticket"] ?: "",
+            state = q["state"],
+            status = q["fox_status"],
+            region = q["fox_region"]?.takeIf { it.isNotEmpty() },
+        )
     }
     if (q["fox_status"] == "profile_required") {
         return GoogleRedirect(
@@ -108,8 +122,11 @@ public fun FoxLoginFrontend.oauthSignInUrl(provider: String, redirectUri: String
  * `app.foxlogin.frontend.magiclink.handleMagicLinkRedirect`); otherwise exchanges `fox_code` at
  * the user's region ([RedirectResult.Completed]), or, for a new user, asks first
  * ([RedirectResult.CountryRequired], [RedirectResult.ProfileRequired]; then call
- * [completeGoogleSignUp]). `fox_error` throws [FoxLoginError] with that code (not retryable for
- * `access_denied` and `email_not_verified`); a `state` other than [expectedState] throws
+ * [completeGoogleSignUp]). An email the provider did not verify gives
+ * [RedirectResult.EmailCodeRequired] ([startSocialEmailCode], [finishSocialEmailCode]); the
+ * return of [startSocialLink] gives [RedirectResult.SocialLinkReady] ([finishSocialLink]).
+ * `fox_error` throws [FoxLoginError] with that code (not retryable for `access_denied`,
+ * `email_not_verified` and `social_account_in_use`); a `state` other than [expectedState] throws
  * `invalid_state`.
  */
 public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: String? = null): RedirectResult? {
@@ -120,9 +137,11 @@ public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: S
             status = 400,
             code = err,
             message = "The sign-in did not finish ($err).",
-            retryable = err != "access_denied" && err != "email_not_verified",
+            retryable = err != "access_denied" && err != "email_not_verified" && err != "social_account_in_use",
         )
     }
+    if (r.emailCodeRequired) return RedirectResult.EmailCodeRequired(r.ticket ?: "", r.region)
+    if (r.socialLinkReady) return RedirectResult.SocialLinkReady(r.ticket ?: "", r.region)
     if (r.profileRequired) return RedirectResult.ProfileRequired(r.ticket ?: "", r.fields, r.country)
     if (r.countryRequired) return RedirectResult.CountryRequired(r.ticket ?: "")
     val code = r.code?.takeIf { it.isNotEmpty() } ?: return null
@@ -162,4 +181,223 @@ public suspend fun FoxLoginFrontend.completeGoogleSignUp(
             if (profile != null) put("profile", toJsonElement(profile))
         }.toString()
     return completeSignIn("client.oauth.complete", body)
+}
+
+// ---- Native sign-in: ID tokens from Android's Credential Manager or Apple ----
+
+private val NATIVE_PROVIDERS = listOf("google", "apple")
+private val NONCE_RANDOM = java.security.SecureRandom()
+
+/**
+ * The nonce of one native sign-in. Give [hashed] (the SHA-256 of [raw], lowercase hex) to the
+ * provider: `GetGoogleIdOption.Builder().setNonce(nonce.hashed)` or Apple's request `nonce`.
+ * Send [raw] to [signInWithIdToken]: Fox Login checks that the token carries its hash. Make a new
+ * one for every sign-in; each works once.
+ */
+public data class NativeNonce(val raw: String, val hashed: String) {
+    public companion object {
+        /** A new random nonce (32 bytes, base64url) and its SHA-256. */
+        public fun create(): NativeNonce {
+            val bytes = ByteArray(32).also { NONCE_RANDOM.nextBytes(it) }
+            val raw = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+            return NativeNonce(raw, sha256Hex(raw))
+        }
+
+        /** SHA-256 of [value] in lowercase hex: what the provider must put in the token. */
+        public fun sha256Hex(value: String): String =
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+    }
+}
+
+/** What [signInWithIdToken] answers. */
+public sealed class NativeSignInResult {
+    /** Signed in, or a second factor is needed: [result] as from any other sign-in. */
+    public data class Completed(val result: SignInResult) : NativeSignInResult()
+
+    /** A new user: ask for the country, then call [completeGoogleSignUp] with [ticket]. */
+    public data class CountryRequired(val ticket: String) : NativeSignInResult()
+
+    /**
+     * The provider's verified email belongs to an existing account: nobody is signed in. The
+     * person proves the account is theirs at [region] (`POST /v1/client/oauth/link/start` and
+     * `/v1/client/oauth/link` with [ticket]), or signs in the way they used before.
+     */
+    public data class LinkRequired(val ticket: String, val region: String?) : NativeSignInResult()
+
+    /**
+     * The provider did not verify the email: nobody is signed in yet. Send a code with
+     * [startSocialEmailCode] ([ticket], [region]) and finish with [finishSocialEmailCode].
+     */
+    public data class EmailCodeRequired(val ticket: String, val region: String?) : NativeSignInResult()
+}
+
+/**
+ * Native sign-in: signs in with an ID token the app got on the device, without a browser.
+ *
+ * - Google on Android: Credential Manager's bottom sheet (`GetGoogleIdOption` or
+ *   `GetSignInWithGoogleOption`, with your Web client ID as `serverClientId` and
+ *   `nonce.hashed` as the nonce) gives `GoogleIdTokenCredential.idToken`.
+ * - Apple: the identity token of Sign in with Apple (on Android there is no Apple sheet: use
+ *   [oauthSignInUrl] with `apple` in a Custom Tab instead).
+ *
+ * [provider] is `google` or `apple`; [nonce] is [NativeNonce.raw]. [country] creates a new user
+ * at once (else [NativeSignInResult.CountryRequired]); [profile] holds the application's
+ * user fields for a new user; [name] is the name Apple gave the app (the first time only).
+ * The application must list the app's client IDs (Google) or bundle IDs (Apple) in the
+ * dashboard, else `provider_not_configured`. A token that is not for this application, has
+ * expired or carries another nonce throws `invalid_id_token`; a nonce used before throws
+ * `nonce_used`. Anything else throws [FoxLoginError] invalid_provider (status 0) before
+ * anything is sent.
+ */
+public suspend fun FoxLoginFrontend.signInWithIdToken(
+    provider: String,
+    idToken: String,
+    nonce: String,
+    country: String? = null,
+    profile: Map<String, Any?>? = null,
+    name: String? = null,
+): NativeSignInResult {
+    if (provider !in NATIVE_PROVIDERS) {
+        throw FoxLoginError(
+            status = 0,
+            code = "invalid_provider",
+            message = "Native sign-in takes google or apple.",
+            details = mapOf("field" to "provider"),
+        )
+    }
+    val phone = profile?.get("phone")
+    if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) throw invalidPhone()
+    val body =
+        buildJsonObject {
+            put("provider", provider)
+            put("id_token", idToken)
+            put("nonce", nonce)
+            if (country != null) put("country", country)
+            if (profile != null) put("profile", toJsonElement(profile))
+            if (!name.isNullOrBlank()) put("name", name)
+        }.toString()
+    val at = entryHost()
+    val text = post("client.oauth.native", body, at) { it }
+    return socialAnswer(text, at)
+}
+
+/** Reads a social sign-in answer: a session (or second factor), or one of the `status` tickets. */
+private suspend fun FoxLoginFrontend.socialAnswer(text: String, at: String): NativeSignInResult {
+    val obj = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject }.getOrNull()
+    val status = (obj?.get("status") as? kotlinx.serialization.json.JsonPrimitive)?.content
+    val ticket = (obj?.get("ticket") as? kotlinx.serialization.json.JsonPrimitive)?.content
+    val region = (obj?.get("region") as? kotlinx.serialization.json.JsonPrimitive)?.content
+    if (status == "country_required" && ticket != null) return NativeSignInResult.CountryRequired(ticket)
+    if (status == "link_required" && ticket != null) return NativeSignInResult.LinkRequired(ticket, region)
+    if (status == "email_code_required" && ticket != null) return NativeSignInResult.EmailCodeRequired(ticket, region)
+    return NativeSignInResult.Completed(interpretSignIn(json.decodeFromString<app.foxlogin.SignInResponse>(text), at))
+}
+
+// ---- Unverified provider email: a code to that address ----
+
+/**
+ * `email_code_required` ([RedirectResult.EmailCodeRequired] or
+ * [NativeSignInResult.EmailCodeRequired]), step 1: emails a 6-digit code (valid 10 minutes, 5
+ * tries) to the address the provider gave. Pass `fox_region` as [region]: the call goes to the
+ * region that issued [ticket]. Returns `code_sent` with the masked address. At most 3 codes per
+ * ticket, then `rate_limited` (429); a wrong or expired ticket throws `invalid_code`.
+ */
+public suspend fun FoxLoginFrontend.startSocialEmailCode(ticket: String, region: String? = null): SocialEmailCodeSent {
+    val body = buildJsonObject { put("ticket", ticket) }.toString()
+    val host = if (region.isNullOrEmpty()) entryHost() else hostOf(region)
+    return post("client.oauth.email_code.start", body, host, SocialEmailCodeSent()) { json.decodeFromString<SocialEmailCodeSent>(it) }
+}
+
+/**
+ * `email_code_required`, step 2: the [code] proves the mailbox, then the sign-in goes on as for
+ * a verified email. [NativeSignInResult.Completed] (signed in, or a second factor),
+ * [NativeSignInResult.CountryRequired] (a new user: [completeGoogleSignUp] with the ticket and
+ * the country, or pass [country] here at once) or [NativeSignInResult.LinkRequired] (the
+ * account lives in another region). A wrong or expired code (or ticket) throws `invalid_code`;
+ * also `email_in_use_other_method` (409), `account_banned`, `account_locked`,
+ * `ip_country_not_allowed`, `invitation_required` (403).
+ */
+public suspend fun FoxLoginFrontend.finishSocialEmailCode(
+    ticket: String,
+    code: String,
+    country: String? = null,
+    region: String? = null,
+): NativeSignInResult {
+    val body =
+        buildJsonObject {
+            put("ticket", ticket)
+            put("code", code)
+            if (!country.isNullOrEmpty()) put("country", country)
+        }.toString()
+    val at = if (region.isNullOrEmpty()) entryHost() else hostOf(region)
+    val text = post("client.oauth.email_code", body, at) { it }
+    return socialAnswer(text, at)
+}
+
+// ---- Social accounts of the signed-in user ----
+// Every call needs a recent sign-in: otherwise `reauthentication_required` (403) with
+// `details["factors"]`; step up (`stepUp`, `stepUpWithPasskey`) and call again. Listing does not.
+
+/** The social accounts linked to the signed-in user. */
+public suspend fun FoxLoginFrontend.listSocialAccounts(): List<SocialAccount> =
+    authed("client.social_accounts.list", null, SocialAccountList()) { json.decodeFromString<SocialAccountList>(it) }.data
+
+/**
+ * Starts linking a [provider] account (`google`, `microsoft`, `github`, `apple`, …) to the
+ * signed-in user: open [SocialLinkStart.url] in a browser. It comes back to [redirectUri] (one
+ * of the application's redirect URLs) with [RedirectResult.SocialLinkReady]; then
+ * [finishSocialLink]. Errors: `provider_disabled`, `provider_not_configured`,
+ * `apple_native_only` (422), `redirect_uri_not_allowed` (400), `reauthentication_required` (403).
+ */
+public suspend fun FoxLoginFrontend.startSocialLink(provider: String, redirectUri: String, state: String? = null): SocialLinkStart {
+    val body =
+        buildJsonObject {
+            put("redirect_uri", redirectUri)
+            if (!state.isNullOrEmpty()) put("state", state)
+        }.toString()
+    return authed("client.social_accounts.start", body, params = mapOf("provider" to provider)) { json.decodeFromString<SocialLinkStart>(it) }
+}
+
+/**
+ * Finishes a link with the `fox_ticket` of [RedirectResult.SocialLinkReady], as the same user who
+ * started it (at that user's region). Returns the linked account. Errors: `invalid_code` (the
+ * ticket), `not_this_account` (403), `social_account_in_use` (409: linked to another user).
+ */
+public suspend fun FoxLoginFrontend.finishSocialLink(ticket: String): SocialAccount {
+    val body = buildJsonObject { put("ticket", ticket) }.toString()
+    return authed("client.social_accounts.finish", body) { json.decodeFromString<SocialAccount>(it) }
+}
+
+/**
+ * Links a [provider] (`google` or `apple`) account to the signed-in user with an ID token from
+ * the device ([NativeNonce.raw] as [nonce]), like [signInWithIdToken]. Returns the linked
+ * account. Errors: `invalid_id_token` (401), `nonce_used`, `social_account_in_use` (409).
+ * Another provider throws `invalid_provider` (status 0) before anything is sent.
+ */
+public suspend fun FoxLoginFrontend.linkSocialNative(provider: String, idToken: String, nonce: String): SocialAccount {
+    if (provider !in NATIVE_PROVIDERS) {
+        throw FoxLoginError(
+            status = 0,
+            code = "invalid_provider",
+            message = "Native sign-in takes google or apple.",
+            details = mapOf("field" to "provider"),
+        )
+    }
+    val body =
+        buildJsonObject {
+            put("provider", provider)
+            put("id_token", idToken)
+            put("nonce", nonce)
+        }.toString()
+    return authed("client.social_accounts.native", body) { json.decodeFromString<SocialAccount>(it) }
+}
+
+/**
+ * Unlinks the signed-in user's [provider] account. `not_found` (404) when none is linked;
+ * `last_sign_in_method` (409) when it is the account's only way to sign in.
+ */
+public suspend fun FoxLoginFrontend.unlinkSocialAccount(provider: String) {
+    authed<Unit>("client.social_accounts.delete", null, params = mapOf("provider" to provider)) { }
 }

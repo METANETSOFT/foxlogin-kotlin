@@ -17,7 +17,7 @@ public data class Identifier(
     val verified: Boolean = false,
     @SerialName("verified_at") val verifiedAt: String? = null,
     val primary: Boolean = false,
-    /** `user`, `owner`, `social`, `import` or `guest`. */
+    /** `user`, `owner`, `social`, `import` or `guest` (older guest sign-ups). */
     val source: String = "user",
     /** `active`, `pending` (unverified value given at sign-up, held 24 hours) or `quarantined`. */
     val state: String = "active",
@@ -26,16 +26,15 @@ public data class Identifier(
 
 /**
  * `identifiers` of the application's public configuration ([AppConfig.identifiers]): the mode
- * (`off`, `optional`, `required`) of each identifier kind at sign-up, whether guest accounts
- * are on ([FoxLoginClient.signUpAsGuest]) and the calling code a national number typed in the
- * sign-in box gets (digits, e.g. `"90"`; `null` when none).
+ * (`off`, `optional`, `required`) of each identifier kind at sign-up and the calling code a
+ * national number typed in the sign-in box gets (digits, e.g. `"90"`; `null` when none). A
+ * `guest` key from older servers is ignored.
  */
 @Serializable
 public data class IdentifierSettings(
     val email: String = "required",
     val phone: String = "off",
     val username: String = "off",
-    val guest: Boolean = false,
     @SerialName("default_calling_code") val defaultCallingCode: String? = null,
 )
 
@@ -146,13 +145,10 @@ public object FoxLoginErrorCodes {
     /** 400: users can't pick labels at sign-up any more. */
     public const val LABELS_NOT_ALLOWED: String = "labels_not_allowed"
 
-    /** 403: the application has no guest accounts. */
-    public const val GUEST_DISABLED: String = "guest_disabled"
-
     /** 400: no email, phone or username was given. */
     public const val MISSING_IDENTIFIER: String = "missing_identifier"
 
-    /** 402: the plan does not include this (several values of a kind, guests). */
+    /** 402: the plan does not include this (several values of a kind). */
     public const val PLAN_LIMIT: String = "plan_limit"
 
     /** 422: a custom field can only be deleted after it has been off for 30 days. */
@@ -163,6 +159,24 @@ public object FoxLoginErrorCodes {
 
     /** 400: not a valid username. */
     public const val INVALID_USERNAME: String = "invalid_username"
+
+    /** 422: the username is reserved (`admin`, `support`, digits only, …; `details["field"] = "username"`). */
+    public const val USERNAME_RESERVED: String = "username_reserved"
+
+    /** 409: that social provider account is linked to another user of the application. */
+    public const val SOCIAL_ACCOUNT_IN_USE: String = "social_account_in_use"
+
+    /** 409: the social account is the account's only way to sign in, so it can't be unlinked. */
+    public const val LAST_SIGN_IN_METHOD: String = "last_sign_in_method"
+
+    /** 422: Apple sign-in of this application works only in its iOS app (native sign-in). */
+    public const val APPLE_NATIVE_ONLY: String = "apple_native_only"
+
+    /**
+     * Not an error but a `fox_status` / `status`: the provider did not verify the email; a code
+     * goes to it first (`startSocialEmailCode`, `finishSocialEmailCode`).
+     */
+    public const val EMAIL_CODE_REQUIRED: String = "email_code_required"
 }
 
 /**

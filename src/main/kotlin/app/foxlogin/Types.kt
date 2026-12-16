@@ -4,13 +4,15 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** An end user of your application. */
 @Serializable
 public data class User(
     val id: String,
     val region: String,
-    /** The primary email; `null` when the account has none (phone, username or guest accounts). */
+    /** The primary email; `null` when the account has none (phone or username accounts). */
     val email: String? = null,
     @SerialName("email_verified") val emailVerified: Boolean = false,
     val name: String? = null,
@@ -240,9 +242,16 @@ public data class SignInMethods(
     val username: Boolean = false,
 )
 
-/** Whether a sign-in provider is on. */
+/**
+ * Whether a sign-in provider is on. [nativeOnly] (Apple): the provider works only for native
+ * sign-in in the application's own iOS app; web pages and browser sign-in hide its button
+ * (browser sign-in answers `apple_native_only`).
+ */
 @Serializable
-public data class ProviderState(val enabled: Boolean = false)
+public data class ProviderState(
+    val enabled: Boolean = false,
+    @SerialName("native_only") val nativeOnly: Boolean = false,
+)
 
 /** `{"google": {"enabled": true}, "microsoft": …, "github": …, "apple": …}` */
 @Serializable
@@ -326,7 +335,7 @@ public data class AppConfig(
     @SerialName("password_reset") val passwordReset: PasswordResetSettings? = null,
     /** Whether passkeys are on; `null` from older servers. */
     val passkeys: PasskeySettings? = null,
-    /** Which identifiers sign-up takes, guests and the default calling code; `null` from older servers. */
+    /** Which identifiers sign-up takes and the default calling code; `null` from older servers. */
     val identifiers: IdentifierSettings? = null,
 ) {
     /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown (`on` reads as `optional`). */
@@ -339,7 +348,9 @@ public data class AppConfig(
 /**
  * The query of the page a social sign-in (Google, Microsoft, GitHub, Apple) or a magic link
  * returned to, read by [parseGoogleRedirect]. Exactly one of [code], [ticket], [error] or
- * [magicToken] is set. With a [ticket], [status] is `country_required` or `profile_required`.
+ * [magicToken] is set. With a [ticket], [status] is `country_required`, `profile_required`,
+ * `email_code_required` (the provider did not verify the email: [FoxLoginClient.startSocialEmailCode])
+ * or `social_link_ready` (a signed-in link: [FoxLoginClient.finishSocialLink]).
  */
 public data class GoogleRedirect(
     /** `fox_code`: pass to [FoxLoginClient.exchangeGoogleCode]. */
@@ -352,7 +363,10 @@ public data class GoogleRedirect(
     val state: String? = null,
     /** `fox_region` (`eu`, `tr`): the region that issued [code]; pass it to [FoxLoginClient.exchangeGoogleCode]. */
     val region: String? = null,
-    /** `fox_status`: `country_required` or `profile_required` for a new user, otherwise `null`. */
+    /**
+     * `fox_status`: `country_required` or `profile_required` for a new user,
+     * `email_code_required` or `social_link_ready`, otherwise `null`.
+     */
     val status: String? = null,
     /**
      * `fox_fields` with `profile_required`: the application's required fields Google doesn't
@@ -372,7 +386,17 @@ public data class GoogleRedirect(
     val isMagicLink: Boolean get() = magicToken != null
 
     /** A new user whose country is needed: ask for it, then call [FoxLoginClient.completeGoogleSignUp]. */
-    val countryRequired: Boolean get() = ticket != null && status != "profile_required"
+    val countryRequired: Boolean get() = ticket != null && (status == null || status == "country_required")
+
+    /**
+     * The provider did not verify the email: send a code to it with
+     * [FoxLoginClient.startSocialEmailCode] ([ticket], [region]), then
+     * [FoxLoginClient.finishSocialEmailCode].
+     */
+    val emailCodeRequired: Boolean get() = ticket != null && status == "email_code_required"
+
+    /** A signed-in link came back: call [FoxLoginClient.finishSocialLink] with [ticket]. */
+    val socialLinkReady: Boolean get() = ticket != null && status == "social_link_ready"
 
     /**
      * A new user who must fill in the application's required [fields] (and the country when
@@ -394,7 +418,47 @@ public sealed class RedirectResult {
 
     /** A new user who must fill in [fields] (and the country when [country] is `null`). */
     public data class ProfileRequired(val ticket: String, val fields: List<String>, val country: String?) : RedirectResult()
+
+    /**
+     * The provider did not verify the email: nobody is signed in yet. Send a code with
+     * [FoxLoginClient.startSocialEmailCode] ([ticket], [region]) and finish with
+     * [FoxLoginClient.finishSocialEmailCode]. The ticket lives 15 minutes.
+     */
+    public data class EmailCodeRequired(val ticket: String, val region: String?) : RedirectResult()
+
+    /**
+     * A social account link started with [FoxLoginClient.startSocialLink] came back: finish it
+     * with [FoxLoginClient.finishSocialLink] ([ticket]) while the same user is signed in.
+     */
+    public data class SocialLinkReady(val ticket: String, val region: String?) : RedirectResult()
 }
+
+/** Answer of [FoxLoginClient.startSocialEmailCode]: `code_sent` and the masked address the code went to. */
+@Serializable
+public data class SocialEmailCodeSent(val status: String = "code_sent", val email: String? = null)
+
+/** A social account linked to the signed-in user ([FoxLoginClient.listSocialAccounts]). */
+@Serializable
+public data class SocialAccount(
+    /** `google`, `microsoft`, `github`, `apple`, … */
+    val provider: String,
+    /** The email the provider gave, or `null`. */
+    val email: String? = null,
+    /** When it was linked (RFC 3339). */
+    @SerialName("linked_at") val linkedAt: String? = null,
+    /** When it was last used to sign in (RFC 3339), or `null`. */
+    @SerialName("last_used_at") val lastUsedAt: String? = null,
+)
+
+@Serializable
+internal data class SocialAccountList(val data: List<SocialAccount> = emptyList())
+
+/**
+ * Answer of [FoxLoginClient.startSocialLink]: open [url] in a browser (a Custom Tab on
+ * Android) within [expiresIn] seconds.
+ */
+@Serializable
+public data class SocialLinkStart(val url: String, @SerialName("expires_in") val expiresIn: Long = 0)
 
 /** `{"status": …}` answers: `verification_sent`, `code_valid`, `valid`, `code_sent`, `link_sent`. */
 @Serializable
@@ -450,8 +514,10 @@ internal data class PasskeyList(val data: List<Passkey> = emptyList())
 
 /**
  * The first half of a passkey ceremony: [passkeyToken] goes back with the answer, [options] are
- * the WebAuthn creation or request options. On Android hand [optionsJson] to Credential Manager
- * (`CreatePublicKeyCredentialRequest` / `GetPublicKeyCredentialOption`) and send the
+ * the WebAuthn creation or request options as the server sends them (`{"publicKey": …}`, the
+ * shape `navigator.credentials.create()` / `get()` take). On Android hand [optionsJson] (the
+ * inner `publicKey` object, which is what Credential Manager expects) to
+ * `CreatePublicKeyCredentialRequest` / `GetPublicKeyCredentialOption` and send the
  * `registrationResponseJson` / `authenticationResponseJson` back as the credential.
  */
 @Serializable
@@ -460,8 +526,30 @@ public data class PasskeyChallenge(
     val options: JsonElement,
     @SerialName("expires_in") val expiresIn: Long = 0,
 ) {
-    /** [options] as a JSON string. */
-    val optionsJson: String get() = options.toString()
+    /**
+     * The inner WebAuthn options (`PublicKeyCredentialCreationOptions` or
+     * `PublicKeyCredentialRequestOptions` in JSON form): `options.publicKey`, or [options] itself
+     * when it has no `publicKey` wrapper.
+     */
+    val publicKey: JsonElement
+        get() = ((options as? JsonObject)?.get("publicKey") as? JsonObject) ?: options
+
+    /**
+     * [publicKey] as a JSON string: the `requestJson` of Android's
+     * `CreatePublicKeyCredentialRequest` and `GetPublicKeyCredentialOption`.
+     */
+    val optionsJson: String get() = publicKey.toString()
+
+    /** [options] as a JSON string, wrapper included (`{"publicKey": …}`), for WebView/JS code. */
+    val fullOptionsJson: String get() = options.toString()
+
+    /** The relying-party ID (the passkey domain): `rp.id` of a registration, `rpId` of a sign-in. */
+    val rpId: String?
+        get() {
+            val inner = publicKey as? JsonObject ?: return null
+            val rp = (inner["rp"] as? JsonObject)?.get("id") ?: inner["rpId"]
+            return (rp as? JsonPrimitive)?.takeIf { it.isString }?.content
+        }
 }
 
 /**

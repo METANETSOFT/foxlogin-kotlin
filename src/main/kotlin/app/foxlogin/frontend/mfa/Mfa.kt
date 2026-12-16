@@ -115,12 +115,17 @@ public suspend fun FoxLoginFrontend.removeSmsMfa(code: String) {
 
 /**
  * The signed-in user confirms it is them, with their [password] or a second-factor [code]
- * (TOTP, recovery or SMS; give exactly one). The stored access token is replaced with a fresh
- * one whose `auth_time` (and `mfa_time` for a code) is now; the refresh token stays. Call it
- * when your backend answers `step_up_required`, then send the request again. Both or neither
- * throws `invalid_field` (status 0) before anything is sent.
+ * (give exactly one). A [code] is from the authenticator app or a recovery code; with [factor]
+ * `"sms"` the code [sendSmsMfaCode] texted, `"email"` the emailed code, `"recovery_code"` a
+ * recovery code (used up). [factor] is sent only with a code. A passkey uses
+ * `startPasskeyStepUp` and `stepUpWithPasskey`. The stored access token is replaced with a
+ * fresh one whose `auth_time` (and `mfa_time` for a code) is now; the refresh token stays. Call
+ * it when your backend answers `step_up_required`, or when Fox Login answers
+ * `reauthentication_required` (for example to [changePassword]; `details["factors"]` lists
+ * what the user can use), then send the request again. Both or neither throws `invalid_field`
+ * (status 0) before anything is sent.
  */
-public suspend fun FoxLoginFrontend.stepUp(password: String? = null, code: String? = null): StepUpResult {
+public suspend fun FoxLoginFrontend.stepUp(password: String? = null, code: String? = null, factor: String? = null): StepUpResult {
     val hasPassword = !password.isNullOrEmpty()
     val hasCode = !code.isNullOrEmpty()
     if (hasPassword == hasCode) {
@@ -133,9 +138,18 @@ public suspend fun FoxLoginFrontend.stepUp(password: String? = null, code: Strin
     }
     val body =
         buildJsonObject {
-            if (hasPassword) put("password", password) else put("code", code)
+            if (hasPassword) {
+                put("password", password)
+            } else {
+                put("code", code)
+                if (!factor.isNullOrEmpty()) put("factor", factor)
+            }
         }.toString()
-    val r = authed("client.step_up", body) { json.decodeFromString<StepUpResponse>(it) }
+    return applyStepUp(authed("client.step_up", body) { json.decodeFromString<StepUpResponse>(it) })
+}
+
+/** Keeps the fresh access token of a step-up answer and returns its facts. */
+internal suspend fun FoxLoginFrontend.applyStepUp(r: StepUpResponse): StepUpResult {
     val current = session
     if (current != null && !r.accessToken.isNullOrEmpty()) {
         storeSession(

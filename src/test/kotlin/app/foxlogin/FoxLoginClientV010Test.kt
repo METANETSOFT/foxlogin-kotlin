@@ -199,6 +199,59 @@ class FoxLoginClientV010Test {
         }
 
     @Test
+    fun `password change - a factor or a passkey step-up, then the change with the fresh token`() =
+        runTest {
+            var changes = 0
+            val fox =
+                client { c ->
+                    when (c.at) {
+                        "eu.auth.foxlogin.app/v1/client/sign_in/magic_link/verify" -> 200 to sessionJson(region = "EU")
+                        "eu.auth.foxlogin.app/v1/client/password" ->
+                            if (++changes == 1) {
+                                403 to """{"error":{"code":"reauthentication_required","message":"x",""" +
+                                    """"details":{"second_factor":true,"factors":["totp","passkey"]}}}"""
+                            } else {
+                                200 to """{"sessions_revoked":2}"""
+                            }
+                        "eu.auth.foxlogin.app/v1/client/step_up" ->
+                            200 to """{"access_token":"at_code","expires_in":600,"auth_time":1797000000,"amr":["pwd","recovery","mfa"],"mfa":true}"""
+                        "eu.auth.foxlogin.app/v1/client/step_up/passkey" ->
+                            200 to """{"passkey_token":"pkt_s","options":{"publicKey":{"challenge":"abc"}},"expires_in":300}"""
+                        "eu.auth.foxlogin.app/v1/client/step_up/passkey/verify" ->
+                            200 to """{"access_token":"at_passkey","expires_in":600,"auth_time":1797000100,"amr":["pwd","passkey","mfa"],"mfa":true}"""
+                        else -> null
+                    }
+                }
+            fox.signInWithMagicLink(token = "fml_1")
+
+            val refused = assertFailsWith<FoxLoginError> { fox.changePassword("pw", "new-pw-123") }
+            assertEquals("reauthentication_required", refused.code)
+            assertEquals(403, refused.status)
+
+            val r = fox.stepUp(code = "abcd-efgh", factor = "recovery_code")
+            assertEquals(listOf("pwd", "recovery", "mfa"), r.amr)
+            assertEquals("at_code", fox.getToken())
+            assertEquals("""{"code":"abcd-efgh","factor":"recovery_code"}""", calls.last().body)
+
+            assertEquals("pkt_s", fox.startPasskeyStepUp().passkeyToken)
+            val p = fox.stepUpWithPasskey("pkt_s", """{"id":"cred","type":"public-key"}""")
+            assertEquals(StepUpResult(authTime = 1797000100, amr = listOf("pwd", "passkey", "mfa"), mfa = true), p)
+            val verify = calls.last()
+            assertEquals("/v1/client/step_up/passkey/verify", verify.path)
+            assertEquals("Bearer at_code", verify.authorization)
+            assertEquals("pkt_s", verify.json()["passkey_token"]?.jsonPrimitive?.content)
+            assertNull(verify.json()["mfa_token"])
+
+            assertEquals(2, fox.changePassword("pw", "new-pw-123"))
+            val change = calls.last()
+            assertEquals("Bearer at_passkey", change.authorization)
+            assertEquals("""{"current_password":"pw","new_password":"new-pw-123"}""", change.body)
+
+            fox.stepUp(password = "pw", factor = "sms")
+            assertEquals("""{"password":"pw"}""", calls.last().body)
+        }
+
+    @Test
     fun `invitations - lookup and accept at the token's region, following wrong_region`() =
         runTest {
             val fox =

@@ -6,8 +6,11 @@ import app.foxlogin.PasskeyChallenge
 import app.foxlogin.PasskeyList
 import app.foxlogin.Session
 import app.foxlogin.SignInResult
+import app.foxlogin.StepUpResponse
+import app.foxlogin.StepUpResult
 import app.foxlogin.User
 import app.foxlogin.frontend.FoxLoginFrontend
+import app.foxlogin.frontend.mfa.applyStepUp
 import app.foxlogin.json
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
@@ -94,6 +97,27 @@ public suspend fun FoxLoginFrontend.finishPasskeyMfa(mfaToken: String, passkeyTo
 /** [finishPasskeyMfa] with the credential as JSON text. */
 public suspend fun FoxLoginFrontend.finishPasskeyMfa(mfaToken: String, passkeyToken: String, credentialJson: String): User =
     finishPasskeyMfa(mfaToken, passkeyToken, parseCredential(credentialJson))
+
+/**
+ * Step-up with a passkey, step 1: the request options with the signed-in user's passkeys.
+ * Throws `no_passkey` (400) when the user has none.
+ */
+public suspend fun FoxLoginFrontend.startPasskeyStepUp(): PasskeyChallenge =
+    authed("client.step_up.passkey", null) { json.decodeFromString<PasskeyChallenge>(it) }
+
+/**
+ * Step 2: the authenticator's answer proves the user again, like `stepUp` with a code: the
+ * stored access token is replaced with a fresh one with `mfa` set. A passkey that does not
+ * verify throws `invalid_passkey` (401); an expired challenge `invalid_passkey_token`.
+ */
+public suspend fun FoxLoginFrontend.stepUpWithPasskey(passkeyToken: String, credential: JsonElement): StepUpResult {
+    val body = buildJsonObject { put("passkey_token", passkeyToken); put("credential", credential) }.toString()
+    return applyStepUp(authed("client.step_up.passkey.verify", body) { json.decodeFromString<StepUpResponse>(it) })
+}
+
+/** [stepUpWithPasskey] with the credential as JSON text (Android's `authenticationResponseJson`). */
+public suspend fun FoxLoginFrontend.stepUpWithPasskey(passkeyToken: String, credentialJson: String): StepUpResult =
+    stepUpWithPasskey(passkeyToken, parseCredential(credentialJson))
 
 private fun parseCredential(text: String): JsonElement =
     try {
