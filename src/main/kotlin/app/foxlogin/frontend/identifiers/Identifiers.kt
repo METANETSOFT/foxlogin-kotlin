@@ -23,8 +23,9 @@ import kotlinx.serialization.json.put
 //
 // Adding, changing or deleting an identifier needs a strong factor enrolled (an authenticator
 // app, a passkey or recovery codes; otherwise 403 strong_factor_required). The flow:
-// startIdentifierChange -> the steps it lists (submitIdentifierChangeOldCode,
-// submitIdentifierChangeFactor) -> confirmIdentifierChange with the code sent to the new value.
+// startIdentifierChange -> submitIdentifierChangeFactor -> confirmIdentifierChange (with the code
+// sent to the new value for an email or phone). Steps: `factor` then `new_code` for an email or
+// phone add / change, `factor` only for a delete or a username. No code goes to the old value.
 
 /** The user's identifiers, the strong factors enrolled and whether changes are frozen. */
 public suspend fun FoxLoginFrontend.listIdentifiers(requirementsToken: String? = null): IdentifierList =
@@ -33,8 +34,8 @@ public suspend fun FoxLoginFrontend.listIdentifiers(requirementsToken: String? =
 /**
  * Starts an identifier change: [action] is `add`, `change` or `delete`, [kind] is `email`,
  * `phone` or `username`; [identifierId] names the value to change or delete, [value] is the new
- * value (add, change). The answer lists the steps; a code to the old value is sent at once when
- * a step needs it. Errors: `strong_factor_required` (403), `identifiers_frozen` (423),
+ * value (add, change). The answer lists the steps (`factor`, then `new_code` for an email or
+ * phone add / change). Errors: `strong_factor_required` (403), `identifiers_frozen` (423),
  * `last_identifier` / `required_identifier` (409), `plan_limit` (402).
  */
 public suspend fun FoxLoginFrontend.startIdentifierChange(
@@ -54,7 +55,11 @@ public suspend fun FoxLoginFrontend.startIdentifierChange(
     return bearerCall("client.identifiers.changes.create", body, requirementsToken) { decodeChange(it) }
 }
 
-/** The `old_code` step: the code sent to the value being changed (or to a verified channel). */
+/**
+ * The legacy `old_code` step: the code sent to the value being changed (or to a verified
+ * channel). Only changes started before 2026-12-15 carry it.
+ */
+@Deprecated("No code goes to the old value any more; only changes started before 2026-12-15 carry an old_code step.")
 public suspend fun FoxLoginFrontend.submitIdentifierChangeOldCode(
     changeId: String,
     code: String,

@@ -269,8 +269,8 @@ class FlexibleIdentifiersTest {
     fun `identifier change flow and its error codes`() =
         runTest {
             val change =
-                """{"change":{"id":"chg_1","action":"change","kind":"email","steps":[{"step":"old_code","done":false},""" +
-                    """{"step":"factor","done":false},{"step":"new_code","done":false}],"factors":["totp","passkey"],""" +
+                """{"change":{"id":"chg_1","action":"change","kind":"email","steps":[{"step":"factor","done":false},""" +
+                    """{"step":"new_code","done":false}],"factors":["totp","passkey"],""" +
                     """"expires_at":"2026-12-14T00:00:00Z"}}"""
             var factorEnrolled = true
             val fox =
@@ -296,7 +296,7 @@ class FlexibleIdentifiersTest {
             assertTrue(list.factors.totp && list.factors.recoveryCodes)
             val started = fox.startIdentifierChange("change", "email", identifierId = "idn_1", value = "new@b.com")
             assertEquals("chg_1", started.id)
-            assertEquals(listOf("old_code", "factor", "new_code"), started.steps.map { it.step })
+            assertEquals(listOf("factor", "new_code"), started.steps.map { it.step })
             val body = calls.last().json()
             assertEquals("idn_1", body["identifier_id"]!!.jsonPrimitive.content)
             assertEquals("Bearer at1", calls.last().auth)
@@ -313,6 +313,30 @@ class FlexibleIdentifiersTest {
             val e = assertFailsWith<FoxLoginError> { fox.startIdentifierChange("add", "phone", value = "+905321234567") }
             assertEquals(FoxLoginErrorCodes.STRONG_FACTOR_REQUIRED, e.code)
             assertEquals(listOf("totp", "passkey"), e.details["factors"])
+        }
+
+    @Test
+    fun `updateProfile changing an identifier answers 409 identifier_change_2fa_required`() =
+        runTest {
+            val fox =
+                client { c ->
+                    when (c.path) {
+                        "/v1/client/sign_in" -> 200 to session()
+                        "/v1/client/profile" ->
+                            409 to """{"error":{"code":"identifier_change_2fa_required","message":"change the phone with a strong factor",""" +
+                                """"details":{"field":"phone","factors":["totp"],"steps":["factor","new_code"]}}}"""
+                        else -> null
+                    }
+                }
+            fox.signIn("a@b.com", "pw")
+            val e = assertFailsWith<FoxLoginError> { fox.updateProfile(profile = mapOf("phone" to "+905321234567")) }
+            assertEquals(409, e.status)
+            assertEquals(FoxLoginErrorCodes.IDENTIFIER_CHANGE_2FA_REQUIRED, e.code)
+            assertEquals("identifier_change_2fa_required", FoxLoginErrorCodes.IDENTIFIER_CHANGE_2FA_REQUIRED)
+            assertEquals("identifier_change_required", FoxLoginErrorCodes.IDENTIFIER_CHANGE_REQUIRED)
+            assertEquals("phone", e.details["field"])
+            assertEquals(listOf("totp"), e.details["factors"])
+            assertEquals(listOf("factor", "new_code"), e.details["steps"])
         }
 
     @Test

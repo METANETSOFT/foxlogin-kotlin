@@ -144,6 +144,19 @@ Bearer, at the host of the user's region.
 | `revokeSession({id})` | `DELETE /v1/client/sessions/{id}` | — | `204`; `404` when it is not an open session of the user |
 | `revokeOtherSessions()` | `POST /v1/client/sessions/revoke_others` | — | `200 {"revoked": n}`; the calling session stays |
 
+**Identifier changes (2026-12-15).** `PATCH /v1/client/profile` (`updateProfile`) that would
+change `email`, `phone` or `username` answers `409 identifier_change_2fa_required` with
+`details = {"field": "email"|"phone"|"username", "factors": [strong factors the account has:
+"totp", "passkey", "recovery_code"; empty = set one up first], "steps": ["factor", "new_code"]}`.
+The end user changes identifiers with `POST /v1/client/identifiers/changes` and its steps:
+`factor` (TOTP, passkey or recovery code; SMS/email codes never count) then `new_code` for an
+email or phone add / change; `factor` only for a delete or a username; no code to the old value.
+`POST /v1/client/identifiers/changes/{change_id}/old_code` (`client.identifiers.changes.old_code`)
+is deprecated: only changes started before 2026-12-15 carry an `old_code` step. The Management
+API (`PATCH /v1/applications/{app}/users/{user}`) still answers `409 identifier_change_required`;
+owners change identifiers directly at `/v1/applications/{app_id}/users/{user_id}/identifiers`
+(no codes, no 2FA).
+
 OwnSession = `{"id", "current", "method", "ip", "user_agent", "created_at", "last_active_at", "expires_at"}`.
 `two_factor` = `{"enabled", "factors": ["totp"|"sms"|"passkey"], "totp", "sms", "passkeys": n, "required", "passed"}`:
 what the account has, whether the application requires two-factor authentication, and whether

@@ -380,7 +380,9 @@ public class FoxLoginClient(
         requirementsToken: String? = null,
     ): IdentifierChange = core.startIdentifierChange(action, kind, identifierId, value, requirementsToken)
 
-    /** The `old_code` step of an identifier change. */
+    /** The legacy `old_code` step of an identifier change (only changes started before 2026-12-15). */
+    @Deprecated("No code goes to the old value any more; only changes started before 2026-12-15 carry an old_code step.")
+    @Suppress("DEPRECATION")
     public suspend fun submitIdentifierChangeOldCode(changeId: String, code: String, requirementsToken: String? = null): IdentifierChange =
         core.submitIdentifierChangeOldCode(changeId, code, requirementsToken)
 
