@@ -1,0 +1,176 @@
+name: Release
+
+# A merge to main releases the version in pom.xml: tag v<version>, GitHub Release, JitPack build
+# and Maven Central (when its secrets are set). Pushing a v* tag or running the workflow by hand
+# (from main or a tag) publishes that version too.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Run tests (SDK and foxlogin-ktor)
+        run: mvn -B -q -f pom-modules.xml test
+
+  # Reads the version from the package manifest. On a push to main it creates the tag
+  # v<version> and its GitHub Release (notes = that version's CHANGELOG.md section) when the tag
+  # does not exist yet; an already released version publishes nothing. A pushed v* tag or a manual
+  # run publishes the version (creating the Release if it is missing). Tags made here with
+  # GITHUB_TOKEN start no other workflow, so publishing happens only in this run.
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(python3 -c "import xml.etree.ElementTree as E; print(E.parse('pom.xml').getroot().findtext('{http://maven.apache.org/POM/4.0.0}version'))")"
+          if [ -z "$version" ]; then echo "::error::No version found in the manifest"; exit 1; fi
+          tag="v$version"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF_TYPE" = "branch" ] && [ "$GITHUB_REF_NAME" != "main" ]; then
+            echo "::error::Run this workflow from main or a v* tag"; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the manifest version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git fetch --tags --force --quiet
+          tag_exists=false
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then tag_exists=true; fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "branch" ] && [ "$tag_exists" = "true" ]; then
+            echo "$TAG already exists: nothing to release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Release notes: the "## <version>" section of CHANGELOG.md.
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v || index($0, "## [" v "]") == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then echo "Release $VERSION" > release-notes.md; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists."
+          else
+            prerelease=""
+            case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+            if [ "$tag_exists" = "true" ]; then
+              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release-notes.md $prerelease
+            else
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file release-notes.md $prerelease
+            fi
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  # JitPack builds a tag the first time someone asks for it; asking here means the first user
+  # does not wait. Not fatal: JitPack keeps building on demand either way.
+  jitpack:
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Ask JitPack to build ${{ needs.release.outputs.tag }}
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          url="https://jitpack.io/com/github/METANETSOFT/foxlogin-kotlin/$TAG/foxlogin-kotlin-$TAG.pom"
+          for i in $(seq 1 20); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 "$url" || true)"
+            echo "JitPack answered $code"
+            if [ "$code" = "200" ]; then exit 0; fi
+            sleep 30
+          done
+          echo "::warning::JitPack has not finished building $TAG yet; see https://jitpack.io/#METANETSOFT/foxlogin-kotlin"
+
+  # Maven Central through the Central Portal (namespace app.foxlogin). Skipped, with a notice,
+  # until the repository has the secrets MAVEN_CENTRAL_USERNAME / MAVEN_CENTRAL_PASSWORD (a Portal
+  # user token), MAVEN_GPG_PRIVATE_KEY (ASCII-armored) and MAVEN_GPG_PASSPHRASE.
+  maven-central:
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+      HAS_GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY != '' }}
+    steps:
+      - name: Check the Maven Central secrets
+        id: secrets
+        run: |
+          missing=""
+          [ -n "$MAVEN_CENTRAL_USERNAME" ] || missing="$missing MAVEN_CENTRAL_USERNAME"
+          [ -n "$MAVEN_CENTRAL_PASSWORD" ] || missing="$missing MAVEN_CENTRAL_PASSWORD"
+          [ "$HAS_GPG_KEY" = "true" ] || missing="$missing MAVEN_GPG_PRIVATE_KEY"
+          [ -n "$MAVEN_GPG_PASSPHRASE" ] || missing="$missing MAVEN_GPG_PASSPHRASE"
+          if [ -n "$missing" ]; then
+            echo "::notice title=Maven Central skipped::Secrets not set:$missing. Create a Central Portal account, verify the app.foxlogin namespace, add a GPG key, then set these repository secrets. JitPack still serves the release."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ok == 'true'
+
+      - name: Set up JDK 17 with the Central server and the GPG key
+        if: steps.secrets.outputs.ok == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Publish the SDK
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          mvn -B -DskipTests install
+          mvn -B -P release -DskipTests deploy
+
+      - name: Publish foxlogin-ktor
+        if: steps.secrets.outputs.ok == 'true'
+        run: mvn -B -P release -DskipTests -f foxlogin-ktor/pom.xml deploy

@@ -15,12 +15,12 @@ repositories {
     maven("https://jitpack.io")
 }
 dependencies {
-    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.11.0-beta.1")
+    implementation("com.github.METANETSOFT:foxlogin-kotlin:v0.12.0")
 }
 ```
 
-`0.11.0-beta.1` is a pre-release (SDK contract 0.11); the last stable release is `0.9.0`. The
-Maven Central coordinates below apply once the package is published there.
+`0.12.0` is the current release (SDK contract 0.11). Maven Central publishing is prepared; the
+coordinates below apply once the package is published there.
 
 ### Maven
 
@@ -28,7 +28,7 @@ Maven Central coordinates below apply once the package is published there.
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>0.11.0-beta.1</version>
+  <version>0.12.0</version>
 </dependency>
 ```
 
@@ -36,7 +36,7 @@ Maven Central coordinates below apply once the package is published there.
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:0.11.0-beta.1")
+    implementation("app.foxlogin:foxlogin-kotlin:0.12.0")
 }
 ```
 
@@ -796,7 +796,7 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 
 A separate artifact. `foxlogin-kotlin` itself has no Ktor dependency, so Android apps and other
 JVM code that do not run a Ktor server never compile or ship any of it. Built locally with
-`mvn -f pom-modules.xml install`, the coordinates are `app.foxlogin:foxlogin-ktor:0.11.0-beta.1`;
+`mvn -f pom-modules.xml install`, the coordinates are `app.foxlogin:foxlogin-ktor:0.12.0`;
 the application brings Ktor 3 (`io.ktor:ktor-server-auth`).
 
 ```kotlin

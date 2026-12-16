@@ -6,12 +6,12 @@
 
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-ktor</artifactId>
-  <version>0.11.0-beta.1</version>
+  <version>0.12.0</version>
   <packaging>jar</packaging>
 
   <name>Fox Login Ktor server integration</name>
   <description>Optional Ktor server authentication provider for the Fox Login Kotlin SDK: verifies the session token, sets the principal, label and fresh-sign-in route checks, and the standard 401/403 JSON answers.</description>
-  <url>https://github.com/myagizmaktav/foxlogin-sdks</url>
+  <url>https://github.com/METANETSOFT/foxlogin-kotlin</url>
 
   <licenses>
     <license>
@@ -19,6 +19,23 @@
       <url>https://opensource.org/licenses/MIT</url>
     </license>
   </licenses>
+
+  <developers>
+    <developer>
+      <id>myagizmaktav</id>
+      <name>Mehmet Yağız Maktav</name>
+      <email>myagizmaktav@gmail.com</email>
+      <organization>METANETSOFT</organization>
+      <organizationUrl>https://github.com/METANETSOFT</organizationUrl>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:https://github.com/METANETSOFT/foxlogin-kotlin.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/METANETSOFT/foxlogin-kotlin.git</developerConnection>
+    <url>https://github.com/METANETSOFT/foxlogin-kotlin</url>
+    <tag>HEAD</tag>
+  </scm>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -105,4 +122,76 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <!-- Maven Central (Central Portal): mvn -P release deploy. Needs the `central` server
+         (a Portal user token) in settings.xml and a GPG key with MAVEN_GPG_PASSPHRASE; the
+         release workflow (.github/workflows/release.yml) sets both up from repository secrets. -->
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals>
+                  <goal>jar-no-fork</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <!-- Kotlin API docs in Javadoc format (the javadoc jar Maven Central requires). -->
+          <plugin>
+            <groupId>org.jetbrains.dokka</groupId>
+            <artifactId>dokka-maven-plugin</artifactId>
+            <version>2.0.0</version>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>javadocJar</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>sign</goal>
+                </goals>
+                <configuration>
+                  <gpgArguments>
+                    <arg>--pinentry-mode</arg>
+                    <arg>loopback</arg>
+                  </gpgArguments>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.9.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>true</autoPublish>
+              <waitUntil>published</waitUntil>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
