@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Builds the base SDK and its optional framework modules together:
+       mvn -f pom-modules.xml test
+     The base artifact (pom.xml, app.foxlogin:foxlogin-kotlin) is built exactly as on its own and
+     does not depend on any framework; foxlogin-ktor is a separate artifact that apps add only
+     when they run a Ktor server. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>app.foxlogin</groupId>
+  <artifactId>foxlogin-kotlin-modules</artifactId>
+  <version>0.12.0</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>.</module>
+    <module>foxlogin-ktor</module>
+  </modules>
+</project>

@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   pull_request:
+    branches: [main, staging]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -18,5 +20,8 @@ jobs:
           java-version: "17"
           cache: maven
 
-      - name: Run tests
-        run: mvn -B -q test
+      - name: Run tests (SDK and framework module)
+        run: mvn -B -q -f pom-modules.xml test
+
+      - name: Build the release artifacts (sources, javadoc; unsigned)
+        run: mvn -B -q -P release -Dgpg.skip -DskipTests -f pom-modules.xml verify

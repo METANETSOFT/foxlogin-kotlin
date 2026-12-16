@@ -1,115 +1,93 @@
 package app.foxlogin
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.JsonArray
+import app.foxlogin.frontend.FoxLoginFrontend
+import app.foxlogin.frontend.hosted.exchangeHostedCode
+import app.foxlogin.frontend.hosted.handleHostedRedirect
+import app.foxlogin.frontend.hosted.hostedSignInUrl
+import app.foxlogin.frontend.hosted.hostedSignOutUrl
+import app.foxlogin.frontend.identifiers.cancelIdentifierChange
+import app.foxlogin.frontend.identifiers.confirmIdentifierChange
+import app.foxlogin.frontend.identifiers.disputeIdentifierChange
+import app.foxlogin.frontend.identifiers.identifierChangePasskeyOptions
+import app.foxlogin.frontend.identifiers.listIdentifiers
+import app.foxlogin.frontend.identifiers.makeIdentifierPrimary
+import app.foxlogin.frontend.identifiers.resendIdentifierChangeCode
+import app.foxlogin.frontend.identifiers.restoreIdentifierDispute
+import app.foxlogin.frontend.identifiers.startIdentifierChange
+import app.foxlogin.frontend.identifiers.submitIdentifierChangeFactor
+import app.foxlogin.frontend.identifiers.submitIdentifierChangeOldCode
+import app.foxlogin.frontend.invitations.acceptInvitation
+import app.foxlogin.frontend.invitations.lookupInvitation
+import app.foxlogin.frontend.magiclink.handleMagicLinkRedirect
+import app.foxlogin.frontend.magiclink.sendMagicLink
+import app.foxlogin.frontend.magiclink.signInWithMagicLink
+import app.foxlogin.frontend.mfa.disableTotp
+import app.foxlogin.frontend.mfa.enableSmsMfa
+import app.foxlogin.frontend.mfa.enableTotp
+import app.foxlogin.frontend.mfa.removeSmsMfa
+import app.foxlogin.frontend.mfa.sendMfaSmsCode
+import app.foxlogin.frontend.mfa.sendSmsMfaCode
+import app.foxlogin.frontend.mfa.setupSmsMfa
+import app.foxlogin.frontend.mfa.setupTotp
+import app.foxlogin.frontend.mfa.changePassword
+import app.foxlogin.frontend.mfa.stepUp
+import app.foxlogin.frontend.passkeys.deletePasskey
+import app.foxlogin.frontend.passkeys.finishPasskeyMfa
+import app.foxlogin.frontend.passkeys.finishPasskeyRegistration
+import app.foxlogin.frontend.passkeys.finishPasskeySignIn
+import app.foxlogin.frontend.passkeys.listPasskeys
+import app.foxlogin.frontend.passkeys.renamePasskey
+import app.foxlogin.frontend.passkeys.startPasskeyMfa
+import app.foxlogin.frontend.passkeys.startPasskeyRegistration
+import app.foxlogin.frontend.passkeys.startPasskeySignIn
+import app.foxlogin.frontend.passkeys.startPasskeyStepUp
+import app.foxlogin.frontend.passkeys.stepUpWithPasskey
+import app.foxlogin.frontend.sms.sendSmsCode
+import app.foxlogin.frontend.sms.signInWithSms
+import app.foxlogin.frontend.social.completeGoogleSignUp
+import app.foxlogin.frontend.social.exchangeGoogleCode
+import app.foxlogin.frontend.social.googleSignInUrl
+import app.foxlogin.frontend.social.oauthSignInUrl
+import app.foxlogin.frontend.social.NativeSignInResult
+import app.foxlogin.frontend.social.signInWithIdToken
+import app.foxlogin.frontend.social.finishSocialEmailCode
+import app.foxlogin.frontend.social.finishSocialLink
+import app.foxlogin.frontend.social.linkSocialNative
+import app.foxlogin.frontend.social.listSocialAccounts
+import app.foxlogin.frontend.social.startSocialEmailCode
+import app.foxlogin.frontend.social.startSocialLink
+import app.foxlogin.frontend.social.unlinkSocialAccount
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import java.net.URI
-import java.net.URLDecoder
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.cancellation.CancellationException
-
-private val REGION_PATTERN = Regex("^pk_(?:live|test)_([a-z]{2})_")
+import app.foxlogin.frontend.hosted.createPkce as hostedCreatePkce
+import app.foxlogin.frontend.social.handleRedirect as socialHandleRedirect
+import app.foxlogin.frontend.social.parseGoogleRedirect as socialParseGoogleRedirect
 
 /** Reads the region (`eu`, `tr`, ...) out of a publishable key such as `pk_live_eu_abc123`. */
-public fun regionFromPublishableKey(key: String): String {
-    val match =
-        REGION_PATTERN.find(key)
-            ?: throw FoxLoginError(
-                status = 0,
-                code = "invalid_publishable_key",
-                message = "The publishable key must look like pk_live_<region>_…",
-            )
-    return match.groupValues[1]
-}
+public fun regionFromPublishableKey(key: String): String = keyRegion(key)
 
 /**
- * Reads the URL Google sign-in returned to (e.g. `myapp://auth?fox_code=…&state=…`). Returns
- * `null` when [url] is not a Fox Login return (no `fox_code`, `fox_status` or `fox_error`).
+ * Reads the URL a social sign-in (Google, Microsoft, GitHub, Apple) or a magic link returned to
+ * (e.g. `myapp://auth?fox_code=…&state=…`). Returns `null` when [url] is not a Fox Login return
+ * (no `fox_code`, `fox_status`, `fox_error` or `fox_magic`). [FoxLoginClient.handleRedirect]
+ * does the parsing and the next call for you. The same as
+ * `app.foxlogin.frontend.social.parseGoogleRedirect`.
  * A new user may need the country first ([GoogleRedirect.countryRequired]) or the application's
  * required fields ([GoogleRedirect.profileRequired], with `fields` and maybe `country`); then
  * call [FoxLoginClient.completeGoogleSignUp].
  *
  * When you passed a `state` to [FoxLoginClient.googleSignInUrl], pass the same value as
- * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`.
+ * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`. A magic
+ * link ([GoogleRedirect.magicToken]) is not checked: it may be opened on another device than the
+ * one that asked for it.
  */
-public fun parseGoogleRedirect(url: String, expectedState: String? = null): GoogleRedirect? {
-    val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return null
-    val q =
-        query.split('&').filter { it.isNotEmpty() }.associate { pair ->
-            val i = pair.indexOf('=')
-            val k = if (i < 0) pair else pair.substring(0, i)
-            val v = if (i < 0) "" else pair.substring(i + 1)
-            URLDecoder.decode(k, "UTF-8") to URLDecoder.decode(v, "UTF-8")
-        }
-    if ("fox_code" !in q && "fox_status" !in q && "fox_error" !in q) return null
-    if (expectedState != null && q["state"] != expectedState) {
-        throw FoxLoginError(
-            status = 400,
-            code = "invalid_state",
-            message = "The sign-in did not start in this app. Start again.",
-        )
-    }
-    q["fox_error"]?.let { return GoogleRedirect(error = it, state = q["state"]) }
-    if (q["fox_status"] == "country_required") {
-        return GoogleRedirect(ticket = q["fox_ticket"] ?: "", state = q["state"], status = "country_required")
-    }
-    if (q["fox_status"] == "profile_required") {
-        return GoogleRedirect(
-            ticket = q["fox_ticket"] ?: "",
-            state = q["state"],
-            status = "profile_required",
-            fields = (q["fox_fields"] ?: "").split(',').filter { it.isNotEmpty() },
-            country = q["fox_country"]?.takeIf { it.isNotEmpty() },
-        )
-    }
-    return GoogleRedirect(code = q["fox_code"], state = q["state"], region = q["fox_region"]?.takeIf { it.isNotEmpty() })
-}
-
-private fun toJsonElement(value: Any?): JsonElement =
-    when (value) {
-        null -> JsonNull
-        is JsonElement -> value
-        is String -> JsonPrimitive(value)
-        is Number -> JsonPrimitive(value)
-        is Boolean -> JsonPrimitive(value)
-        is Map<*, *> -> JsonObject(value.entries.associate { (k, v) -> k.toString() to toJsonElement(v) })
-        is Iterable<*> -> JsonArray(value.map { toJsonElement(it) })
-        else -> JsonPrimitive(value.toString())
-    }
-
-@Serializable
-private data class StoredSession(
-    /** Host of the user's region: refresh, sign-out and profile calls go there. */
-    val host: String? = null,
-    val user: User,
-    @SerialName("refresh_token") val refreshToken: String,
-    @SerialName("access_token") val accessToken: String,
-    @SerialName("expires_at") val expiresAtEpochMillis: Long,
-)
+public fun parseGoogleRedirect(url: String, expectedState: String? = null): GoogleRedirect? =
+    socialParseGoogleRedirect(url, expectedState)
 
 /**
- * End-user client: sign-up, sign-in, sessions. One instance per application.
+ * End-user client with every feature: [FoxLoginFrontend] (the core: sign-up, sign-in, tokens,
+ * profile, sign-out, discovery) plus social sign-in, magic links, passkeys, two-factor, SMS
+ * sign-in, hosted pages, invitations and identifier management as members. One instance per application.
  *
  * ```kotlin
  * val fox = FoxLoginClient(publishableKey = "pk_live_eu_...")
@@ -118,309 +96,24 @@ private data class StoredSession(
  * val token = fox.getToken() // send to your backend as a Bearer token
  * ```
  *
- * Every instance method is a `suspend` function; call them from a coroutine (a `ViewModel`
- * scope on Android, or any `CoroutineScope` on the JVM). Observe [authState] to react to
- * sign-in, refresh and sign-out.
- *
- * Users are stored in their country's region. The client sends every call to the right region
- * host by itself: sign-up to the country's region, sign-in and codes to the region that has the
- * address, session calls to the user's region. [regionHosts] overrides region hosts (tests,
- * self-hosting), e.g. `mapOf("EU" to "http://localhost:8081", "TR" to "http://localhost:8082")`.
+ * Kept as it was for existing code. A new app that wants R8 / ProGuard to drop the features it
+ * does not use takes [FoxLoginFrontend] and imports only the feature packages it needs
+ * (`app.foxlogin.frontend.social`, `.magiclink`, `.passkeys`, `.mfa`, `.sms`, `.hosted`,
+ * `.invitations`, `.identifiers`). See [FoxLoginFrontend] for routing, discovery and `FOXLOGIN_BASE_URL`.
  */
 public class FoxLoginClient(
     publishableKey: String,
     baseUrl: String? = null,
-    private val storage: SessionStorage = MemorySessionStorage(),
+    storage: SessionStorage = MemorySessionStorage(),
     httpClient: OkHttpClient = OkHttpClient(),
     regionHosts: Map<String, String> = emptyMap(),
-) {
-    private val key: String = publishableKey
+    discoveryUrl: String? = null,
+    allowedHosts: List<String> = emptyList(),
+) : FoxLoginFrontend(publishableKey, baseUrl, storage, httpClient, regionHosts, discoveryUrl, allowedHosts) {
+    /** This client as the core type, so the calls below reach the feature extensions. */
+    private val core: FoxLoginFrontend get() = this
 
-    /** The entry region host, from the publishable key, e.g. `https://eu.auth.foxlogin.app`. */
-    public val baseUrl: String =
-        (baseUrl ?: "https://${regionFromPublishableKey(publishableKey)}.auth.foxlogin.app").trimEnd('/')
-
-    private val hostOverrides: Map<String, String> =
-        regionHosts.entries.associate { (k, v) -> k.uppercase() to v.trimEnd('/') }
-
-    private val configLock = Mutex()
-
-    @Volatile private var config: AppConfig? = null
-
-    /** Email → host of its region (from sign-up or `locate`), so codes are checked where they were sent. */
-    private val emailHosts = ConcurrentHashMap<String, String>()
-    private val mfaHosts = ConcurrentHashMap<String, String>()
-
-    private val http = HttpSupport(httpClient)
-    private val storageKey: String = "foxlogin:${publishableKey.take(24)}"
-
-    private val loadLock = Mutex()
-
-    @Volatile private var loaded = false
-
-    @Volatile private var session: StoredSession? = null
-
-    private val refreshLock = Mutex()
-    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var refreshJob: Deferred<String?>? = null
-
-    private val _authState = MutableStateFlow<AuthState>(AuthState.SignedOut)
-
-    /** Current authentication state. Updated on sign-in, sign-up verification, refresh and sign-out. */
-    public val authState: StateFlow<AuthState> = _authState.asStateFlow()
-
-    private suspend fun ensureLoaded() {
-        if (loaded) return
-        loadLock.withLock {
-            if (loaded) return
-            val raw = storage.get(storageKey)
-            session =
-                if (raw != null) {
-                    runCatching { json.decodeFromString<StoredSession>(raw) }.getOrElse {
-                        storage.remove(storageKey)
-                        null
-                    }
-                } else {
-                    null
-                }
-            _authState.value = session?.let { AuthState.SignedIn(it.user) } ?: AuthState.SignedOut
-            loaded = true
-        }
-    }
-
-    private suspend fun save(user: User, tokens: TokenPair, host: String? = null) {
-        val stored =
-            StoredSession(
-                host = host ?: session?.host,
-                user = user,
-                refreshToken = tokens.refreshToken,
-                accessToken = tokens.accessToken,
-                expiresAtEpochMillis = System.currentTimeMillis() + tokens.expiresIn * 1000,
-            )
-        session = stored
-        storage.set(storageKey, json.encodeToString(stored))
-        _authState.value = AuthState.SignedIn(user)
-    }
-
-    private suspend fun clear() {
-        val had = session != null
-        session = null
-        storage.remove(storageKey)
-        if (had) _authState.value = AuthState.SignedOut
-    }
-
-    /** The signed-in user, or `null` when signed out. Suspends until the stored session is loaded. */
-    public suspend fun currentUser(): User? {
-        ensureLoaded()
-        return session?.user
-    }
-
-    /**
-     * The application's public configuration: name, region, which sign-in methods are on, the
-     * providers, the user fields the sign-up form should show (off / optional / required) and
-     * where users are stored ([AppConfig.regions]). Fetched once and cached; a failed fetch is
-     * not cached.
-     */
-    public suspend fun getAppConfig(): AppConfig {
-        config?.let { return it }
-        return configLock.withLock {
-            config
-                ?: http.get("$baseUrl/v1/client/app", mapOf("X-Fox-Publishable-Key" to key)) {
-                    json.decodeFromString<AppConfig>(it)
-                }.also { config = it }
-        }
-    }
-
-    private suspend fun configOrNull(): AppConfig? =
-        try {
-            getAppConfig()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-
-    /** Host of a region: an override, the application's map, or `https://<region>.auth.foxlogin.app`. */
-    private suspend fun hostOf(region: String): String {
-        val r = region.uppercase()
-        hostOverrides[r]?.let { return it }
-        return configOrNull()?.regions?.hosts?.get(r)?.trimEnd('/') ?: "https://${r.lowercase()}.auth.foxlogin.app"
-    }
-
-    /**
-     * Which region a country's users are stored in (`EU`, `TR`), from the application's map
-     * ([AppConfig.regions]); without one, Türkiye → `TR` and every other country → `EU`.
-     */
-    public suspend fun regionForCountry(country: String): String {
-        val c = country.trim().uppercase()
-        val regions = configOrNull()?.regions
-        return regions?.countries?.get(c) ?: regions?.defaultRegion ?: if (c == "TR") "TR" else "EU"
-    }
-
-    /**
-     * The region host where this address signs in (asks Fox Login once per address and caches
-     * it). Fox Login answers without telling whether the address has an account. Older,
-     * single-region servers fall back to [baseUrl].
-     */
-    private suspend fun hostForEmail(email: String): String {
-        val k = email.trim().lowercase()
-        emailHosts[k]?.let { return it }
-        val body = buildJsonObject { put("email", email) }.toString()
-        val r =
-            try {
-                post("/v1/client/locate", body) { json.decodeFromString<LocateResponse>(it) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: FoxLoginError) {
-                if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
-                return baseUrl
-            } catch (_: Exception) {
-                return baseUrl
-            }
-        val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
-        emailHosts[k] = host
-        return host
-    }
-
-    /** The region host of the user with this phone number (SMS sign-in); cached like addresses. */
-    private suspend fun hostForPhone(phone: String): String {
-        val k = "phone:${normalizePhone(phone) ?: phone.trim()}"
-        emailHosts[k]?.let { return it }
-        val body = buildJsonObject { put("phone", phone) }.toString()
-        val r =
-            try {
-                post("/v1/client/locate", body) { json.decodeFromString<LocateResponse>(it) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: FoxLoginError) {
-                if (e.code == "rate_limited" || e.code == "invalid_publishable_key") throw e
-                return baseUrl
-            } catch (_: Exception) {
-                return baseUrl
-            }
-        val host = hostOverrides[r.region.uppercase()] ?: r.host.trimEnd('/')
-        emailHosts[k] = host
-        return host
-    }
-
-    private suspend fun sessionHost(): String {
-        val s = session ?: return baseUrl
-        return s.host ?: hostOf(s.user.region)
-    }
-
-    /**
-     * Is this username or phone number valid and still free in the application (all regions)?
-     * [field] is `username` or `phone`. Use it while the user types in a sign-up or profile
-     * form. Email addresses can't be checked (that would reveal which addresses have accounts);
-     * an unknown field throws [FoxLoginError] with code `invalid_field`.
-     */
-    public suspend fun checkAvailability(field: String, value: String): Availability {
-        val body = buildJsonObject { put("field", field); put("value", value) }.toString()
-        return post("/v1/client/check", body) { json.decodeFromString<Availability>(it) }
-    }
-
-    /**
-     * The visitor's IP country and whether the application lets them sign up / sign in from
-     * there (dashboard: Login settings › General › only listed countries + IP check). Use it to
-     * explain before the form; the server enforces it anyway (`ip_country_not_allowed`, 403).
-     * [IpCheck.country] is `null` when unknown.
-     */
-    public suspend fun checkIp(): IpCheck =
-        http.get("$baseUrl/v1/client/ip", mapOf("X-Fox-Publishable-Key" to key)) {
-            json.decodeFromString<IpCheck>(it)
-        }
-
-    /**
-     * Always resolves to `verification_sent`, also when [email] already has an account. [country]
-     * must be an ISO 3166-1 alpha-2 code; the user is stored in that country's region and the
-     * request goes there. [profile] holds the values of the application's user fields (see
-     * [getAppConfig]); values may be strings, numbers, booleans, lists or maps.
-     *
-     * A malformed [email] throws [FoxLoginError] `invalid_email`, a `phone` in [profile] that is
-     * not an international number throws `invalid_field` (both with status 0, before anything is
-     * sent; see [isValidEmail] and [normalizePhone]).
-     */
-    public suspend fun signUp(
-        email: String,
-        password: String,
-        country: String,
-        name: String? = null,
-        profile: Map<String, Any?>? = null,
-    ): SignUpResult {
-        if (!isValidEmail(email)) {
-            throw FoxLoginError(
-                status = 0,
-                code = "invalid_email",
-                message = "Enter a valid email address.",
-                details = mapOf("field" to "email"),
-            )
-        }
-        val phone = profile?.get("phone")
-        if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) {
-            throw FoxLoginError(
-                status = 0,
-                code = "invalid_field",
-                message = "phone: an international number such as +905321234567.",
-                details = mapOf("field" to "phone"),
-            )
-        }
-        val body =
-            buildJsonObject {
-                put("email", email)
-                put("password", password)
-                put("country", country)
-                if (name != null) put("name", name)
-                if (profile != null) put("profile", toJsonElement(profile))
-            }.toString()
-        var host = hostOf(regionForCountry(country))
-        val result =
-            try {
-                post("/v1/client/sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
-            } catch (e: FoxLoginError) {
-                val other = e.details["host"] as? String
-                if (e.code != "wrong_region" || other == null) throw e
-                host = hostOverrides[e.details["region"]?.toString()?.uppercase()] ?: other.trimEnd('/')
-                post("/v1/client/sign_up", body, host) { json.decodeFromString<SignUpResult>(it) }
-            }
-        emailHosts[email.trim().lowercase()] = host
-        return result
-    }
-
-    /** Completes sign-up with the code sent to [email] and stores the resulting session. */
-    public suspend fun verifySignUp(email: String, code: String): SignInResult {
-        val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_up/verify", body, hostForEmail(email))
-    }
-
-    /** Signs in with email and password and stores the resulting session. */
-    public suspend fun signIn(email: String, password: String): SignInResult {
-        val body = buildJsonObject { put("email", email); put("password", password) }.toString()
-        return completeSignIn("/v1/client/sign_in", body, hostForEmail(email))
-    }
-
-    /** Emails a sign-in code. Always resolves to `code_sent`. */
-    public suspend fun sendSignInCode(email: String): CodeSentResult {
-        val body = buildJsonObject { put("email", email) }.toString()
-        return post("/v1/client/sign_in/email_code", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
-    }
-
-    /** Signs in with the emailed code (passwordless) and stores the resulting session. */
-    public suspend fun signInWithCode(email: String, code: String): SignInResult {
-        val body = buildJsonObject { put("email", email); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_in/email_code/verify", body, hostForEmail(email))
-    }
-
-    /** Emails a password reset code. Always resolves to `code_sent`. */
-    public suspend fun startPasswordReset(email: String): CodeSentResult {
-        val body = buildJsonObject { put("email", email) }.toString()
-        return post("/v1/client/password_reset", body, hostForEmail(email)) { json.decodeFromString<CodeSentResult>(it) }
-    }
-
-    /** Sets the new password with the emailed code, ends all other sessions and signs in. */
-    public suspend fun confirmPasswordReset(email: String, code: String, password: String): SignInResult {
-        val body = buildJsonObject { put("email", email); put("code", code); put("password", password) }.toString()
-        return completeSignIn("/v1/client/password_reset/confirm", body, hostForEmail(email))
-    }
+    // ---- SMS sign-in (app.foxlogin.frontend.sms) ----
 
     /**
      * SMS sign-in, step 1: sends a 6-digit code to the user with this [phone] number
@@ -428,294 +121,331 @@ public class FoxLoginClient(
      * account has the number. Needs SMS sign-in turned on for the application. A number that is
      * not international throws [FoxLoginError] `invalid_field` (status 0) before anything is sent.
      */
-    public suspend fun sendSmsCode(phone: String): CodeSentResult {
-        val normalized = normalizePhone(phone) ?: throw invalidPhone()
-        val body = buildJsonObject { put("phone", normalized) }.toString()
-        return post("/v1/client/sign_in/sms", body, hostForPhone(normalized)) { json.decodeFromString<CodeSentResult>(it) }
-    }
+    public suspend fun sendSmsCode(phone: String): CodeSentResult = core.sendSmsCode(phone)
 
     /** SMS sign-in, step 2: the [code] from the SMS signs the user in (or asks for 2FA). */
-    public suspend fun signInWithSms(phone: String, code: String): SignInResult {
-        val normalized = normalizePhone(phone) ?: phone
-        val body = buildJsonObject { put("phone", normalized); put("code", code) }.toString()
-        return completeSignIn("/v1/client/sign_in/sms/verify", body, hostForPhone(normalized))
-    }
+    public suspend fun signInWithSms(phone: String, code: String): SignInResult = core.signInWithSms(phone, code)
+
+    // ---- Social sign-in (app.foxlogin.frontend.social) ----
 
     /**
      * The URL that starts Google sign-in; open it in a browser (a Custom Tab on Android).
-     * [redirectUri] must be one of the application's redirect URLs. Fox Login picks the Google
-     * app itself (its own, or the application's own when set up in the dashboard), so the URL is
-     * the same in both modes. Read the return with [parseGoogleRedirect].
+     * [redirectUri] must be one of the application's redirect URLs. Read the return with
+     * [handleRedirect] (or [parseGoogleRedirect]).
      */
-    public fun googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null): String {
-        val url =
-            "$baseUrl/v1/oauth/google/start".toHttpUrl().newBuilder()
-                .addQueryParameter("publishable_key", key)
-                .addQueryParameter("redirect_uri", redirectUri)
-        if (!state.isNullOrEmpty()) url.addQueryParameter("state", state)
-        if (!country.isNullOrEmpty()) url.addQueryParameter("country", country)
-        return url.build().toString()
-    }
+    public fun googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null): String =
+        core.googleSignInUrl(redirectUri, state, country)
+
+    /**
+     * The URL that starts sign-in with [provider] (`google`, `microsoft`, `github` or `apple`);
+     * open it in a browser (a Custom Tab on Android). The return is handled the same way for
+     * every provider: [handleRedirect] (or [parseGoogleRedirect]). Any other provider throws
+     * [FoxLoginError] `invalid_provider` (status 0, `details["field"] = "provider"`).
+     */
+    public fun oauthSignInUrl(provider: String, redirectUri: String, state: String? = null, country: String? = null): String =
+        core.oauthSignInUrl(provider, redirectUri, state, country)
+
+    /**
+     * Call with the full URL a social sign-in or a magic link returned to. Returns `null` when
+     * [url] is not a Fox Login return; otherwise signs in with a magic link (no state check) or
+     * exchanges `fox_code` at the user's region ([RedirectResult.Completed]), or, for a new user,
+     * asks first ([RedirectResult.CountryRequired], [RedirectResult.ProfileRequired]; then call
+     * [completeGoogleSignUp]). `fox_error` throws [FoxLoginError] with that code (not retryable
+     * for `access_denied` and `email_not_verified`); a `state` other than [expectedState] throws
+     * `invalid_state`.
+     */
+    public suspend fun handleRedirect(url: String, expectedState: String? = null): RedirectResult? =
+        core.handleMagicLinkRedirect(url) ?: core.socialHandleRedirect(url, expectedState)
 
     /**
      * Exchanges the `fox_code` from the Google sign-in return for a session, like [signIn].
      * Pass [GoogleRedirect.region] (`fox_region`) as [region]: the code is exchanged at the region
      * that issued it, which may not be the entry one.
      */
-    public suspend fun exchangeGoogleCode(code: String, region: String? = null): SignInResult {
-        val body = buildJsonObject { put("code", code) }.toString()
-        val host = if (region.isNullOrEmpty()) baseUrl else hostOf(region)
-        return completeSignIn("/v1/client/oauth/token", body, host)
-    }
+    public suspend fun exchangeGoogleCode(code: String, region: String? = null): SignInResult =
+        core.exchangeGoogleCode(code, region)
 
     /**
      * New Google user ([GoogleRedirect.countryRequired] or [GoogleRedirect.profileRequired]):
      * creates the account and signs in. [country] is needed unless the redirect carried one
-     * ([GoogleRedirect.country]); [profile] holds the required fields from `profile_required`
-     * (and optional ones). Field errors (`missing_field`, `invalid_field`, `field_taken`) can be
-     * fixed and sent again with the same [ticket]. A `phone` in [profile] that is not an
-     * international number throws `invalid_field` (status 0) before anything is sent.
+     * ([GoogleRedirect.country]); [profile] holds the required fields from `profile_required`.
      */
     public suspend fun completeGoogleSignUp(
         ticket: String,
         country: String? = null,
         profile: Map<String, Any?>? = null,
-    ): SignInResult {
-        val phone = profile?.get("phone")
-        if (phone is String && phone.isNotBlank() && normalizePhone(phone) == null) throw invalidPhone()
-        val body =
-            buildJsonObject {
-                put("ticket", ticket)
-                if (country != null) put("country", country)
-                if (profile != null) put("profile", toJsonElement(profile))
-            }.toString()
-        return completeSignIn("/v1/client/oauth/complete", body)
-    }
+    ): SignInResult = core.completeGoogleSignUp(ticket, country, profile)
 
-    /** Second step when a sign-in returned [SignInResult.MfaRequired]: a TOTP or recovery code. */
-    public suspend fun verifyMfa(mfaToken: String, code: String): User {
-        val body = buildJsonObject { put("mfa_token", mfaToken); put("code", code) }.toString()
-        val host = mfaHosts[mfaToken] ?: baseUrl
-        val result = post("/v1/client/sign_in/mfa", body, host) { json.decodeFromString<Session>(it) }
-        mfaHosts.remove(mfaToken)
-        save(result.user, result.toTokenPair(), host)
-        return result.user
-    }
+    /**
+     * Native sign-in with an ID token from the device: Google from Android's Credential Manager
+     * bottom sheet, or Apple's identity token. [nonce] is `NativeNonce.raw`; its hash went to the
+     * provider. See `app.foxlogin.frontend.social.signInWithIdToken`.
+     */
+    public suspend fun signInWithIdToken(
+        provider: String,
+        idToken: String,
+        nonce: String,
+        country: String? = null,
+        profile: Map<String, Any?>? = null,
+        name: String? = null,
+    ): NativeSignInResult = core.signInWithIdToken(provider, idToken, nonce, country, profile, name)
+
+    /**
+     * The provider did not verify the email ([RedirectResult.EmailCodeRequired],
+     * [NativeSignInResult.EmailCodeRequired]): emails a 6-digit code to that address. Pass
+     * `fox_region` as [region]. Returns `code_sent` with the masked address.
+     */
+    public suspend fun startSocialEmailCode(ticket: String, region: String? = null): SocialEmailCodeSent =
+        core.startSocialEmailCode(ticket, region)
+
+    /**
+     * Finishes `email_code_required` with the emailed [code]: signed in (or a second factor),
+     * [NativeSignInResult.CountryRequired] or [NativeSignInResult.LinkRequired]. Wrong code:
+     * `invalid_code`.
+     */
+    public suspend fun finishSocialEmailCode(
+        ticket: String,
+        code: String,
+        country: String? = null,
+        region: String? = null,
+    ): NativeSignInResult = core.finishSocialEmailCode(ticket, code, country, region)
+
+    // ---- Social accounts of the signed-in user (app.foxlogin.frontend.social) ----
+
+    /** The social accounts linked to the signed-in user. */
+    public suspend fun listSocialAccounts(): List<SocialAccount> = core.listSocialAccounts()
+
+    /**
+     * Starts linking a [provider] account to the signed-in user: open the returned URL in a
+     * browser; the return ([RedirectResult.SocialLinkReady]) goes to [finishSocialLink]. Needs a
+     * recent sign-in (`reauthentication_required`).
+     */
+    public suspend fun startSocialLink(provider: String, redirectUri: String, state: String? = null): SocialLinkStart =
+        core.startSocialLink(provider, redirectUri, state)
+
+    /** Finishes a link with the ticket of [RedirectResult.SocialLinkReady]; returns the linked account. */
+    public suspend fun finishSocialLink(ticket: String): SocialAccount = core.finishSocialLink(ticket)
+
+    /** Links a Google or Apple account to the signed-in user with an ID token from the device. */
+    public suspend fun linkSocialNative(provider: String, idToken: String, nonce: String): SocialAccount =
+        core.linkSocialNative(provider, idToken, nonce)
+
+    /** Unlinks the signed-in user's [provider] account (`last_sign_in_method` when it is the only way in). */
+    public suspend fun unlinkSocialAccount(provider: String): Unit = core.unlinkSocialAccount(provider)
+
+    // ---- Two-factor and step-up (app.foxlogin.frontend.mfa) ----
 
     /**
      * Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code.
      * For the signed-in user, or with [mfaToken] from [SignInResult.MfaSetupRequired] during a
      * sign-in in an application that requires 2FA. Not active until [enableTotp].
      */
-    public suspend fun setupTotp(mfaToken: String? = null): TotpSetup =
-        mfaCall("/v1/client/mfa/totp/setup", emptyMap(), mfaToken) { json.decodeFromString<TotpSetup>(it) }
+    public suspend fun setupTotp(mfaToken: String? = null): TotpSetup = core.setupTotp(mfaToken)
 
     /**
      * Turns 2FA on with the first [code] from the authenticator app. Returns the one-time recovery
-     * codes (empty when the application turned them off) — show them once. With [mfaToken] the
-     * waiting sign-in finishes too: the session is stored and [TotpEnabled.user] is the
-     * signed-in user.
+     * codes — show them once. With [mfaToken] the waiting sign-in finishes too.
      */
-    public suspend fun enableTotp(code: String, mfaToken: String? = null): TotpEnabled {
-        val r = mfaCall("/v1/client/mfa/totp/enable", mapOf("code" to code), mfaToken) { json.decodeFromString<TotpEnableResponse>(it) }
-        var user: User? = null
-        if (mfaToken != null && r.user != null && r.accessToken != null) {
-            val host = mfaHosts[mfaToken] ?: baseUrl
-            mfaHosts.remove(mfaToken)
-            val tokens =
-                TokenPair(
-                    sessionId = requireNotNull(r.sessionId),
-                    accessToken = r.accessToken,
-                    refreshToken = requireNotNull(r.refreshToken),
-                    tokenType = r.tokenType ?: "Bearer",
-                    expiresIn = requireNotNull(r.expiresIn),
-                )
-            save(r.user, tokens, host)
-            user = r.user
-        }
-        return TotpEnabled(recoveryCodes = r.recoveryCodes ?: emptyList(), user = user)
-    }
+    public suspend fun enableTotp(code: String, mfaToken: String? = null): TotpEnabled = core.enableTotp(code, mfaToken)
 
     /** Turns 2FA off for the signed-in user; needs a current [code] (or a recovery code). */
-    public suspend fun disableTotp(code: String) {
-        mfaCall<Unit>("/v1/client/mfa/totp/disable", mapOf("code" to code), null) { }
-    }
-
-    /** A 2FA call with the access token, or (during a sign-in) with the setup `mfaToken` in the body. */
-    private suspend fun <T> mfaCall(path: String, fields: Map<String, String>, mfaToken: String?, decode: (String) -> T): T {
-        if (mfaToken != null) {
-            val body =
-                buildJsonObject {
-                    for ((k, v) in fields) put(k, v)
-                    put("mfa_token", mfaToken)
-                }.toString()
-            return post(path, body, mfaHosts[mfaToken] ?: baseUrl, decode)
-        }
-        val token = getToken() ?: throw signedOut()
-        val body = buildJsonObject { for ((k, v) in fields) put(k, v) }.toString()
-        return http.post(
-            url = "${sessionHost()}$path",
-            headers = mapOf("X-Fox-Publishable-Key" to key, "Authorization" to "Bearer $token"),
-            body = body,
-            decode = decode,
-        )
-    }
+    public suspend fun disableTotp(code: String): Unit = core.disableTotp(code)
 
     /**
-     * Posts a sign-in-shaped request and interprets the response: either a [Session] (stored,
-     * [SignInResult.SignedIn] returned) or `{"status":"mfa_required"|"mfa_setup_required",
-     * "mfa_token"}` (nothing stored, [SignInResult.MfaRequired] / [SignInResult.MfaSetupRequired]
-     * returned).
+     * Texts the code during a sign-in that returned [SignInResult.MfaRequired] with `sms` in its
+     * factors. Then call [verifyMfa] with factor `sms`.
      */
-    private suspend fun completeSignIn(path: String, body: String, host: String = baseUrl): SignInResult {
-        val r = post(path, body, host) { json.decodeFromString<SignInResponse>(it) }
-        if (r.status == "mfa_required" || r.status == "mfa_setup_required") {
-            val mfaToken = requireNotNull(r.mfaToken)
-            mfaHosts[mfaToken] = host
-            return if (r.status == "mfa_required") SignInResult.MfaRequired(mfaToken) else SignInResult.MfaSetupRequired(mfaToken)
-        }
-        val user = requireNotNull(r.user)
-        val tokens =
-            TokenPair(
-                sessionId = requireNotNull(r.sessionId),
-                accessToken = requireNotNull(r.accessToken),
-                refreshToken = requireNotNull(r.refreshToken),
-                tokenType = r.tokenType ?: "Bearer",
-                expiresIn = requireNotNull(r.expiresIn),
-            )
-        // The session belongs to the user's region (a Google sign-up may be created elsewhere).
-        save(user, tokens, if (user.region.isNotEmpty()) hostOf(user.region) else host)
-        return SignInResult.SignedIn(user)
-    }
+    public suspend fun sendMfaSmsCode(mfaToken: String): StatusResult = core.sendMfaSmsCode(mfaToken)
+
+    /** Starts SMS two-factor setup: texts a code to [phone]. For the signed-in user, or with [mfaToken]. */
+    public suspend fun setupSmsMfa(phone: String, mfaToken: String? = null): StatusResult = core.setupSmsMfa(phone, mfaToken)
+
+    /** Turns SMS two-factor on with the texted [code]. With [mfaToken] the waiting sign-in finishes too. */
+    public suspend fun enableSmsMfa(code: String, mfaToken: String? = null): SmsMfaEnabled = core.enableSmsMfa(code, mfaToken)
+
+    /** Texts a code to the signed-in user's two-factor phone (to remove the factor, or for [stepUp]). */
+    public suspend fun sendSmsMfaCode(): StatusResult = core.sendSmsMfaCode()
+
+    /** Turns SMS two-factor off for the signed-in user; needs a current [code]. */
+    public suspend fun removeSmsMfa(code: String): Unit = core.removeSmsMfa(code)
 
     /**
-     * A valid access token, refreshing first when it expires within 60 seconds; `null` when
-     * signed out. Concurrent callers share one in-flight refresh (refresh tokens rotate, so a
-     * second parallel refresh would be detected as reuse and end the session).
+     * The signed-in user confirms it is them, with their [password] or a second-factor [code]
+     * (give exactly one; [factor] `"sms"`, `"email"` or `"recovery_code"` names the code's kind);
+     * the stored access token is replaced with a fresh one.
      */
-    public suspend fun getToken(): String? {
-        ensureLoaded()
-        val current = session ?: return null
-        val msLeft = current.expiresAtEpochMillis - System.currentTimeMillis()
-        if (msLeft > 60_000L) return current.accessToken
-        return refresh()
-    }
+    public suspend fun stepUp(password: String? = null, code: String? = null, factor: String? = null): StepUpResult =
+        core.stepUp(password, code, factor)
 
     /**
-     * Forces a refresh, returning the new access token (or `null` when signed out, or when the
-     * refresh token was no longer valid). Only one refresh runs at a time; concurrent callers
-     * await the same in-flight call.
+     * The signed-in user changes their password. With a second factor on the account, one of
+     * them must have been passed in the last 10 minutes ([stepUp], [stepUpWithPasskey]),
+     * otherwise `reauthentication_required` (403). Returns how many other sessions ended.
      */
-    public suspend fun refresh(): String? {
-        val job =
-            refreshLock.withLock {
-                refreshJob ?: refreshScope.async { doRefresh() }.also { refreshJob = it }
-            }
-        return try {
-            job.await()
-        } finally {
-            refreshLock.withLock { if (refreshJob === job) refreshJob = null }
-        }
-    }
+    public suspend fun changePassword(currentPassword: String? = null, newPassword: String): Int =
+        core.changePassword(currentPassword, newPassword)
 
-    private suspend fun doRefresh(): String? {
-        ensureLoaded()
-        val current = session ?: return null
-        val body = buildJsonObject { put("refresh_token", current.refreshToken) }.toString()
-        return try {
-            val tokens = post("/v1/client/token", body, sessionHost()) { json.decodeFromString<TokenPair>(it) }
-            save(current.user, tokens)
-            tokens.accessToken
-        } catch (e: FoxLoginError) {
-            if (e.status == 401) {
-                clear()
-                null
-            } else {
-                throw e
-            }
-        }
-    }
+    // ---- Invitations (app.foxlogin.frontend.invitations) ----
 
-    /** The signed-in user, fresh from the server, with their profile. */
-    public suspend fun getProfile(): User {
-        val token = getToken() ?: throw signedOut()
-        val user =
-            http.get("${sessionHost()}/v1/client/profile", mapOf("Authorization" to "Bearer $token")) {
-                json.decodeFromString<User>(it)
-            }
-        updateStoredUser(user)
-        return user
-    }
+    /** What an invitation link (`fit_…` token) invites to. */
+    public suspend fun lookupInvitation(token: String): InvitationInfo = core.lookupInvitation(token)
+
+    /** Accepts an invitation: creates the account (the email is already verified) and signs in. */
+    public suspend fun acceptInvitation(
+        token: String,
+        password: String? = null,
+        name: String? = null,
+        profile: Map<String, Any?>? = null,
+    ): SignInResult = core.acceptInvitation(token, password, name, profile)
+
+    // ---- Magic link (app.foxlogin.frontend.magiclink) ----
 
     /**
-     * The signed-in user changes their own details: [name] and the application's user fields
-     * marked "user can edit" in [profile]. Omitted (`null`) arguments are left unchanged; an
-     * empty [name] or a `null`/empty field value in [profile] removes the value unless the field
-     * is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400) and
-     * `field_taken` (409), with `details["field"]`.
-     *
-     * ```kotlin
-     * fox.updateProfile(name = "Ece", profile = mapOf("username" to "ece"))
-     * ```
+     * Emails a sign-in link to [email]. [redirectUri] is the page or app link of yours the link
+     * returns to, with `fox_magic` and `fox_region` in the query: [handleRedirect] signs in
+     * there. Always resolves to `link_sent`.
      */
-    public suspend fun updateProfile(name: String? = null, profile: Map<String, Any?>? = null): User {
-        val token = getToken() ?: throw signedOut()
-        val body =
-            buildJsonObject {
-                if (name != null) put("name", name)
-                if (profile != null) put("profile", toJsonElement(profile))
-            }.toString()
-        val user =
-            http.patch("${sessionHost()}/v1/client/profile", mapOf("Authorization" to "Bearer $token"), body) {
-                json.decodeFromString<User>(it)
-            }
-        updateStoredUser(user)
-        return user
+    public suspend fun sendMagicLink(email: String, redirectUri: String): StatusResult = core.sendMagicLink(email, redirectUri)
+
+    /** Signs in with the token of a magic link (`fox_magic`), at the region the link names (`fox_region`). */
+    public suspend fun signInWithMagicLink(token: String, region: String? = null): SignInResult =
+        core.signInWithMagicLink(token, region)
+
+    // ---- Passkeys (app.foxlogin.frontend.passkeys) ----
+
+    /** Step 1 of the signed-in user adding a passkey: the creation options. */
+    public suspend fun startPasskeyRegistration(): PasskeyChallenge = core.startPasskeyRegistration()
+
+    /** Step 2: the authenticator's answer ([credential]). Returns the new passkey. */
+    public suspend fun finishPasskeyRegistration(passkeyToken: String, credential: JsonElement, name: String? = null): Passkey =
+        core.finishPasskeyRegistration(passkeyToken, credential, name)
+
+    /** [finishPasskeyRegistration] with the credential as JSON text (Android's `registrationResponseJson`). */
+    public suspend fun finishPasskeyRegistration(passkeyToken: String, credentialJson: String, name: String? = null): Passkey =
+        core.finishPasskeyRegistration(passkeyToken, credentialJson, name)
+
+    /** The signed-in user's passkeys. */
+    public suspend fun listPasskeys(): List<Passkey> = core.listPasskeys()
+
+    /** Renames one of the signed-in user's passkeys. */
+    public suspend fun renamePasskey(id: String, name: String): Passkey = core.renamePasskey(id, name)
+
+    /** Removes one of the signed-in user's passkeys. */
+    public suspend fun deletePasskey(id: String): Unit = core.deletePasskey(id)
+
+    /** Starts a sign-in with a passkey, with no email typed: the request options. */
+    public suspend fun startPasskeySignIn(): PasskeyChallenge = core.startPasskeySignIn()
+
+    /** Sends the authenticator's answer and signs the user in. */
+    public suspend fun finishPasskeySignIn(passkeyToken: String, credential: JsonElement): SignInResult =
+        core.finishPasskeySignIn(passkeyToken, credential)
+
+    /** [finishPasskeySignIn] with the credential as JSON text (Android's `authenticationResponseJson`). */
+    public suspend fun finishPasskeySignIn(passkeyToken: String, credentialJson: String): SignInResult =
+        core.finishPasskeySignIn(passkeyToken, credentialJson)
+
+    /** The request options for the user's passkey during a sign-in that returned [SignInResult.MfaRequired]. */
+    public suspend fun startPasskeyMfa(mfaToken: String): PasskeyChallenge = core.startPasskeyMfa(mfaToken)
+
+    /** Uses the passkey as the second factor: finishes the sign-in, stores the session and returns the user. */
+    public suspend fun finishPasskeyMfa(mfaToken: String, passkeyToken: String, credential: JsonElement): User =
+        core.finishPasskeyMfa(mfaToken, passkeyToken, credential)
+
+    /** [finishPasskeyMfa] with the credential as JSON text. */
+    public suspend fun finishPasskeyMfa(mfaToken: String, passkeyToken: String, credentialJson: String): User =
+        core.finishPasskeyMfa(mfaToken, passkeyToken, credentialJson)
+
+    /** Step-up with a passkey, step 1: the request options with the signed-in user's passkeys. */
+    public suspend fun startPasskeyStepUp(): PasskeyChallenge = core.startPasskeyStepUp()
+
+    /** Step 2: the authenticator's answer; the stored access token is replaced with a fresh one. */
+    public suspend fun stepUpWithPasskey(passkeyToken: String, credential: JsonElement): StepUpResult =
+        core.stepUpWithPasskey(passkeyToken, credential)
+
+    /** [stepUpWithPasskey] with the credential as JSON text. */
+    public suspend fun stepUpWithPasskey(passkeyToken: String, credentialJson: String): StepUpResult =
+        core.stepUpWithPasskey(passkeyToken, credentialJson)
+
+    // ---- Sign-in identifiers (app.foxlogin.frontend.identifiers) ----
+
+    /** The user's identifiers, enrolled strong factors and whether changes are frozen. */
+    public suspend fun listIdentifiers(requirementsToken: String? = null): IdentifierList = core.listIdentifiers(requirementsToken)
+
+    /** Starts adding (`add`), changing (`change`) or deleting (`delete`) an identifier of [kind]. */
+    public suspend fun startIdentifierChange(
+        action: String,
+        kind: String,
+        identifierId: String? = null,
+        value: String? = null,
+        requirementsToken: String? = null,
+    ): IdentifierChange = core.startIdentifierChange(action, kind, identifierId, value, requirementsToken)
+
+    /** The legacy `old_code` step of an identifier change (only changes started before 2026-12-15). */
+    @Deprecated("No code goes to the old value any more; only changes started before 2026-12-15 carry an old_code step.")
+    @Suppress("DEPRECATION")
+    public suspend fun submitIdentifierChangeOldCode(changeId: String, code: String, requirementsToken: String? = null): IdentifierChange =
+        core.submitIdentifierChangeOldCode(changeId, code, requirementsToken)
+
+    /** Passkey request options for the `factor` step of an identifier change. */
+    public suspend fun identifierChangePasskeyOptions(changeId: String, requirementsToken: String? = null): PasskeyChallenge =
+        core.identifierChangePasskeyOptions(changeId, requirementsToken)
+
+    /** The `factor` step: TOTP, recovery code or passkey (never SMS/email codes). */
+    public suspend fun submitIdentifierChangeFactor(changeId: String, factor: StrongFactor, requirementsToken: String? = null): IdentifierChange =
+        core.submitIdentifierChangeFactor(changeId, factor, requirementsToken)
+
+    /** Applies the change with the code sent to the new value (none for usernames and deletes). */
+    public suspend fun confirmIdentifierChange(changeId: String, code: String? = null, requirementsToken: String? = null): IdentifierChangeResult =
+        core.confirmIdentifierChange(changeId, code, requirementsToken)
+
+    /** Sends the pending code of an identifier change again. */
+    public suspend fun resendIdentifierChangeCode(changeId: String, requirementsToken: String? = null): StatusResult =
+        core.resendIdentifierChangeCode(changeId, requirementsToken)
+
+    /** Cancels a pending identifier change. */
+    public suspend fun cancelIdentifierChange(changeId: String, requirementsToken: String? = null): Unit =
+        core.cancelIdentifierChange(changeId, requirementsToken)
+
+    /** Makes a verified extra value the primary one of its kind. */
+    public suspend fun makeIdentifierPrimary(identifierId: String): IdentifierList = core.makeIdentifierPrimary(identifierId)
+
+    /** Disputes a change with the token from the notice link (no sign-in); freezes changes. */
+    public suspend fun disputeIdentifierChange(token: String): JsonElement = core.disputeIdentifierChange(token)
+
+    /** Restores the old value of a disputed change with a strong factor enrolled before it. */
+    public suspend fun restoreIdentifierDispute(disputeId: String, factor: StrongFactor): IdentifierChangeResult =
+        core.restoreIdentifierDispute(disputeId, factor)
+
+    // ---- Hosted pages (app.foxlogin.frontend.hosted) ----
+
+    /**
+     * The URL of a page Fox Login hosts for the application; open it in a browser (a Custom Tab
+     * on Android). [page] is `sign-in`, `sign-up` or `reset-password`. Keep [state] and the PKCE
+     * verifier from [createPkce]; the page returns to [redirectUri] for [handleHostedRedirect].
+     */
+    public fun hostedSignInUrl(
+        redirectUri: String,
+        state: String,
+        codeChallenge: String,
+        page: String = "sign-in",
+        locale: String? = null,
+    ): String = core.hostedSignInUrl(redirectUri, state, codeChallenge, page, locale)
+
+    /** Exchanges the [code] a hosted page returned for a session, at the region in `fox_region`. */
+    public suspend fun exchangeHostedCode(code: String, codeVerifier: String, redirectUri: String, region: String? = null): SignInResult =
+        core.exchangeHostedCode(code, codeVerifier, redirectUri, region)
+
+    /** Call with the full [url] a hosted page returned to and what you kept; checks `state`, then signs in. */
+    public suspend fun handleHostedRedirect(url: String, state: String, codeVerifier: String, redirectUri: String): SignInResult? =
+        core.handleHostedRedirect(url, state, codeVerifier, redirectUri)
+
+    /** The URL of the hosted sign-out page for the current session; `null` when nobody is signed in. */
+    public suspend fun hostedSignOutUrl(redirectUri: String, state: String? = null, locale: String? = null): String? =
+        core.hostedSignOutUrl(redirectUri, state, locale)
+
+    public companion object {
+        /** A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages. */
+        @JvmStatic
+        public fun createPkce(): Pkce = hostedCreatePkce()
     }
-
-    private fun invalidPhone(): FoxLoginError =
-        FoxLoginError(
-            status = 0,
-            code = "invalid_field",
-            message = "phone: an international number such as +905321234567.",
-            details = mapOf("field" to "phone"),
-        )
-
-    private fun signedOut(): FoxLoginError =
-        FoxLoginError(status = 401, code = "signed_out", message = "Sign in first.", retryable = false)
-
-    private suspend fun updateStoredUser(user: User) {
-        val current = session ?: return
-        val stored = current.copy(user = user)
-        session = stored
-        storage.set(storageKey, json.encodeToString(stored))
-        _authState.value = AuthState.SignedIn(user)
-    }
-
-    /** Ends the session on the server (best-effort) and always clears it locally. */
-    public suspend fun signOut() {
-        ensureLoaded()
-        val current = session
-        val host = sessionHost()
-        clear()
-        if (current != null) {
-            runCatching {
-                val body = buildJsonObject { put("refresh_token", current.refreshToken) }.toString()
-                post<Unit>("/v1/client/sign_out", body, host) { }
-            }
-        }
-    }
-
-    /** Releases background resources held for in-flight refresh coordination. */
-    public fun close() {
-        refreshScope.cancel()
-    }
-
-    private suspend fun <T> post(path: String, body: String, host: String = baseUrl, decode: (String) -> T): T =
-        http.post(
-            url = "$host$path",
-            headers = mapOf("X-Fox-Publishable-Key" to key),
-            body = body,
-            decode = decode,
-        )
 }
