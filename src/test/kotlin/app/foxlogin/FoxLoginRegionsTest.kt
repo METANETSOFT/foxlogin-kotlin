@@ -154,6 +154,22 @@ class FoxLoginRegionsTest {
         }
 
     @Test
+    fun `a user id with a server number (usr_tr1_) names the region`() =
+        runTest {
+            for (id in listOf("usr_tr1_1", "usr_tr12_1", "usr_tr_1")) {
+                calls.clear()
+                val fox =
+                    FoxLoginClient(
+                        publishableKey = "pk_live_eu_x",
+                        httpClient = twoRegions(),
+                        storage = stored(user = userJson(region = "", id = id), accessToken = "opaque"),
+                    )
+                fox.stepUp(password = "pw")
+                assertEquals(setOf(tr), signedInHosts().toSet(), id)
+            }
+        }
+
+    @Test
     fun `a call after sign-in follows 409 wrong_region once and remembers the host`() =
         runTest {
             val storage = stored(host = "https://$eu", user = userJson(region = "", id = "usr_1"), accessToken = "opaque")

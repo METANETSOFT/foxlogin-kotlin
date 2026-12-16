@@ -13,7 +13,7 @@ import java.net.URLDecoder
 private val KEY_REGION_PATTERN = Regex("^pk_(?:live|test)_([a-z]{2})_")
 
 /** `prt_tr_…` / `fit_eu_…`: the region a password reset or invitation token names. */
-internal val TOKEN_REGION_PATTERN = Regex("^(prt|fit)_([a-z]{2})_")
+internal val TOKEN_REGION_PATTERN = Regex("^(prt|fit)_([a-z]{2})(?:[1-9][0-9]*)?_")
 
 /** The region of a publishable key (`eu` for `pk_live_eu_…`); throws `invalid_publishable_key`. */
 internal fun keyRegion(key: String): String {

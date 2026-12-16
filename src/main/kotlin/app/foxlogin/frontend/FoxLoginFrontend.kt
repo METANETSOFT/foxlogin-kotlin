@@ -1130,7 +1130,7 @@ public open class FoxLoginFrontend(
     private fun accountRegion(s: StoredSession): String? {
         if (s.user.region.isNotBlank()) return s.user.region.uppercase()
         rgnOfToken(s.accessToken)?.let { return it }
-        return Regex("^usr_([a-z]{2})_").find(s.user.id)?.groupValues?.get(1)?.uppercase()
+        return Regex("^usr_([a-z]{2})(?:[1-9][0-9]*)?_").find(s.user.id)?.groupValues?.get(1)?.uppercase()
     }
 
     /** The `req` claim of a JWT (read, not verified): the open requirements; empty when none. */
