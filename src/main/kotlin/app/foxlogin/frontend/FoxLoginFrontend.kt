@@ -171,6 +171,9 @@ public open class FoxLoginFrontend(
         )
     internal val storageKey: String = "foxlogin:${publishableKey.take(24)}"
 
+    /** One magic-link request at a time looks up or makes the stored verifier. */
+    internal val magicLock = Mutex()
+
     private val loadLock = Mutex()
 
     @Volatile private var loaded = false

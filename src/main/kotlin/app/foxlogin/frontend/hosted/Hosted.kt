@@ -5,6 +5,7 @@ import app.foxlogin.Pkce
 import app.foxlogin.SignInResult
 import app.foxlogin.frontend.FoxLoginFrontend
 import app.foxlogin.queryOf
+import app.foxlogin.s256
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -18,14 +19,15 @@ import java.util.Base64
 private val HOSTED_PAGES = listOf("sign-in", "sign-up", "reset-password")
 private val RANDOM = SecureRandom()
 
-/** A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages. */
+/**
+ * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages and
+ * for magic links whose verifier the application keeps itself.
+ */
 public fun createPkce(): Pkce {
     val bytes = ByteArray(32)
     RANDOM.nextBytes(bytes)
-    val b64 = Base64.getUrlEncoder().withoutPadding()
-    val verifier = b64.encodeToString(bytes)
-    val challenge = b64.encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
-    return Pkce(verifier, challenge)
+    val verifier = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    return Pkce(verifier, s256(verifier))
 }
 
 /**

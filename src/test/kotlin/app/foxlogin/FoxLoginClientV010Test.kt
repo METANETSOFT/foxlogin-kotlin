@@ -318,18 +318,18 @@ class FoxLoginClientV010Test {
 
             // An empty 202 still resolves to link_sent.
             assertEquals("link_sent", fox.sendMagicLink(email = "a@b.com", redirectUri = "myapp://auth").status)
-            assertEquals("""{"email":"a@b.com","redirect_uri":"myapp://auth"}""", calls[1].body)
+            assertEquals(setOf("email", "redirect_uri", "code_challenge"), calls[1].json().keys)
 
             assertNull(fox.handleRedirect("myapp://auth?x=1"))
 
-            // A magic link is not state-checked (it may open on another device).
+            // The state of a magic link is not compared: its PKCE verifier binds it to this client.
             val parsed = parseGoogleRedirect("myapp://auth?fox_magic=fml_1&fox_region=tr", expectedState = "s1")!!
             assertTrue(parsed.isMagicLink)
             assertEquals("tr", parsed.region)
             val magic = fox.handleRedirect("myapp://auth?fox_magic=fml_1&fox_region=tr", expectedState = "s1")
             assertTrue((magic as RedirectResult.Completed).result is SignInResult.SignedIn)
             assertEquals("at_magic", fox.getToken())
-            assertEquals("""{"token":"fml_1"}""", calls.last().body)
+            assertEquals(setOf("token", "code_verifier"), calls.last().json().keys)
 
             val denied = assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_error=access_denied&state=s1", "s1") }
             assertEquals("access_denied", denied.code)

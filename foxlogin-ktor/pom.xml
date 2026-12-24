@@ -6,7 +6,7 @@
 
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-ktor</artifactId>
-  <version>1.12.0</version>
+  <version>1.12.1</version>
   <packaging>jar</packaging>
 
   <name>Fox Login Ktor server integration</name>

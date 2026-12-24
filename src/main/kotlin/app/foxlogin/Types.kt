@@ -377,8 +377,8 @@ public data class GoogleRedirect(
     val country: String? = null,
     /**
      * `fox_magic`: the token of a magic link; pass it with [region] to
-     * [FoxLoginClient.signInWithMagicLink]. Its `state` is not checked (the link may be opened
-     * on another device than the one that asked for it).
+     * [FoxLoginClient.signInWithMagicLink]. Its `state` is not compared: the link is bound to the
+     * client that asked for it by its PKCE verifier.
      */
     val magicToken: String? = null,
 ) {
@@ -553,8 +553,9 @@ public data class PasskeyChallenge(
 }
 
 /**
- * A PKCE pair for the hosted pages, from [FoxLoginClient.createPkce]: keep [verifier] (secret,
- * never in a URL) until the return; [challenge] goes into [FoxLoginClient.hostedSignInUrl].
+ * A PKCE pair for the hosted pages and for magic links, from [FoxLoginClient.createPkce]: keep
+ * [verifier] (secret, never in a URL) until the return; [challenge] goes into
+ * [FoxLoginClient.hostedSignInUrl] or [FoxLoginClient.sendMagicLink].
  */
 public class Pkce(public val verifier: String, public val challenge: String) {
     override fun equals(other: Any?): Boolean = other is Pkce && other.verifier == verifier && other.challenge == challenge
