@@ -34,9 +34,9 @@ private val SOCIAL_PROVIDERS = listOf("google", "microsoft", "github", "apple")
  * call [completeGoogleSignUp].
  *
  * When you passed a `state` to [googleSignInUrl], pass the same value as [expectedState]: a
- * different `state` throws [FoxLoginError] with code `invalid_state`. A magic link
- * ([GoogleRedirect.magicToken]) is not checked: it may be opened on another device than the one
- * that asked for it.
+ * different `state` throws [FoxLoginError] with code `invalid_state`. The state of a magic link
+ * ([GoogleRedirect.magicToken]) is not compared: the link is bound to the client that asked for it
+ * by its PKCE verifier.
  */
 public fun parseGoogleRedirect(url: String, expectedState: String? = null): GoogleRedirect? {
     val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return null
