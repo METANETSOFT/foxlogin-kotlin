@@ -128,6 +128,19 @@ public object FoxLoginErrorCodes {
     /** 410: the link was issued for a value or user that has changed since. */
     public const val LINK_STALE: String = "link_stale"
 
+    /**
+     * 400: a magic link was opened by a client that did not ask for it (its PKCE verifier is
+     * missing or another one). Nobody is signed in and the link stays usable: open it where it
+     * was asked for, or enter the six-digit code from the same email there.
+     */
+    public const val LINK_OTHER_BROWSER: String = "link_other_browser"
+
+    /**
+     * 0 (checked before sending): a magic-link code was entered, but this client asked for no
+     * link in the last 15 minutes.
+     */
+    public const val MAGIC_LINK_NOT_STARTED: String = "magic_link_not_started"
+
     /** 403: a requirements (restricted) token was used for something else (`details["requirements"]`). */
     public const val REQUIREMENTS_PENDING: String = "requirements_pending"
 

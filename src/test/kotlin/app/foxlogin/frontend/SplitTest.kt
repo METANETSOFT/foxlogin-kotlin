@@ -60,8 +60,8 @@ class SplitTest {
     private val featureMethods =
         listOf(
             "sendSmsCode", "signInWithSms", "oauthSignInUrl", "googleSignInUrl", "handleRedirect", "exchangeGoogleCode",
-            "completeGoogleSignUp", "sendMagicLink", "signInWithMagicLink", "setupTotp", "enableTotp", "disableTotp",
-            "setupSmsMfa", "stepUp", "listPasskeys", "startPasskeyRegistration", "finishPasskeySignIn", "hostedSignInUrl",
+            "completeGoogleSignUp", "sendMagicLink", "signInWithMagicLink", "signInWithMagicLinkCode", "setupTotp", "enableTotp",
+            "disableTotp", "setupSmsMfa", "stepUp", "listPasskeys", "startPasskeyRegistration", "finishPasskeySignIn", "hostedSignInUrl",
             "handleHostedRedirect", "lookupInvitation", "acceptInvitation",
         )
 

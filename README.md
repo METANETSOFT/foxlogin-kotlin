@@ -15,11 +15,11 @@ repositories {
     maven("https://jitpack.io")
 }
 dependencies {
-    implementation("com.github.METANETSOFT:foxlogin-kotlin:v1.12.0")
+    implementation("com.github.METANETSOFT:foxlogin-kotlin:v1.12.1")
 }
 ```
 
-`1.12.0` is the current release (SDK contract 0.11). Maven Central publishing is prepared; the
+`1.12.1` is the current release (SDK contract 0.11). Maven Central publishing is prepared; the
 coordinates below apply once the package is published there.
 
 ### Maven
@@ -28,7 +28,7 @@ coordinates below apply once the package is published there.
 <dependency>
   <groupId>app.foxlogin</groupId>
   <artifactId>foxlogin-kotlin</artifactId>
-  <version>1.12.0</version>
+  <version>1.12.1</version>
 </dependency>
 ```
 
@@ -36,7 +36,7 @@ coordinates below apply once the package is published there.
 
 ```kotlin
 dependencies {
-    implementation("app.foxlogin:foxlogin-kotlin:1.12.0")
+    implementation("app.foxlogin:foxlogin-kotlin:1.12.1")
 }
 ```
 
@@ -65,7 +65,7 @@ R8 / ProGuard (Android release builds, `minifyEnabled true`) drop them:
 | Import | Feature |
 |---|---|
 | `app.foxlogin.frontend.social.*` | Google, Microsoft, GitHub, Apple: `oauthSignInUrl`, `googleSignInUrl`, `handleRedirect` (social returns only), `exchangeGoogleCode`, `completeGoogleSignUp`, `parseGoogleRedirect` |
-| `app.foxlogin.frontend.magiclink.*` | sign-in links: `sendMagicLink`, `signInWithMagicLink`, `handleMagicLinkRedirect` |
+| `app.foxlogin.frontend.magiclink.*` | sign-in links: `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
 | `app.foxlogin.frontend.passkeys.*` | passkeys: registration, list / rename / delete, passkey sign-in, passkey as second factor |
 | `app.foxlogin.frontend.mfa.*` | authenticator app (TOTP), SMS second factor, `stepUp` |
 | `app.foxlogin.frontend.sms.*` | sign-in with an SMS code: `sendSmsCode`, `signInWithSms` |
@@ -408,16 +408,13 @@ A missing or invalid field throws `FoxLoginError` with code `missing_field` / `i
 (400) or `field_taken` (409); `error.details["field"]` names the field. A sign-in method that is
 off answers `method_disabled` (403). `User.profile` holds the field values.
 
-### Other providers and magic links
+### Other providers
 
 ```kotlin
 // google, microsoft, github or apple (the provider must be on in the dashboard):
 val url = fox.oauthSignInUrl(provider = "github", redirectUri = "myapp://auth", state = state)
 
-// Or email a sign-in link that opens myapp://auth?fox_magic=…&fox_region=…:
-fox.sendMagicLink(email = "jane@example.com", redirectUri = "myapp://auth") // StatusResult("link_sent")
-
-// In the activity that receives myapp://auth — every provider and magic links alike:
+// In the activity that receives myapp://auth — every provider and magic links (below) alike:
 when (val r = fox.handleRedirect(intent.data.toString(), expectedState = state)) {
     null -> Unit                                       // not a Fox Login return
     is RedirectResult.Completed -> show(r.result)      // SignedIn, MfaRequired or MfaSetupRequired
@@ -430,8 +427,7 @@ when (val r = fox.handleRedirect(intent.data.toString(), expectedState = state))
 
 `handleRedirect` throws `FoxLoginError` with the `fox_error` code ("The sign-in did not finish
 (access_denied).", not retryable for `access_denied` and `email_not_verified`) and
-`invalid_state` for a different `state`. A magic link is not state-checked: it may be opened on
-another device than the one that asked for it. `parseGoogleRedirect` still only reads the URL
+`invalid_state` for a different `state`. `parseGoogleRedirect` still only reads the URL
 (`GoogleRedirect.magicToken` for a magic link, then `signInWithMagicLink(token, region)`).
 
 When the provider gives an email it has not verified (and no account is linked to that provider
@@ -452,6 +448,55 @@ when (val done = fox.finishSocialEmailCode(ticket = r.ticket, code = "123456", c
 A wrong or expired code (or ticket) throws `invalid_code`; at most 3 codes per ticket
 (`rate_limited`). `getAppConfig().providers.apple.nativeOnly` is `true` when Apple works only
 through native sign-in: hide the browser Apple button then (`apple_native_only` otherwise).
+
+### Magic links
+
+The email carries a link to your redirect URI (with `fox_magic` and `fox_region`) and a six-digit
+code. Both work once, for 15 minutes, and only for the client that asked (PKCE, S256).
+
+**App or desktop: one client with a persistent storage.** `sendMagicLink` makes the PKCE verifier
+and keeps it in the client's `SessionStorage` for 15 minutes; the sign-in calls use it and remove
+it after a successful sign-in. With the default `MemorySessionStorage` the verifier is lost when
+the app restarts before the link is opened.
+
+```kotlin
+val fox = FoxLoginClient(publishableKey = "pk_live_eu_...", storage = myStorage)
+fox.sendMagicLink(email = "jane@example.com", redirectUri = "myapp://auth") // always "link_sent"
+
+// When the link opens your app:
+val back = fox.handleRedirect(intent.data.toString())                       // RedirectResult.Completed
+
+// The email was opened on another device: the user types its six-digit code here.
+val result = fox.signInWithMagicLinkCode(email = "jane@example.com", code = "482913")
+```
+
+Asking for another link keeps the verifier, so an earlier link still works.
+
+**Web backend: keep the verifier in the visitor's own session.** One client must not be shared by
+several visitors with the stored verifier: they would all use the same one, and a link one visitor
+asked for would sign in another. Make a pair per visitor and pass it in; the client then stores no
+verifier. The client also holds the signed-in user, so make one per request.
+
+```kotlin
+import app.foxlogin.frontend.magiclink.handleMagicLinkRedirect
+
+val pkce = FoxLoginClient.createPkce()
+visitorSession["magic_verifier"] = pkce.verifier // server side, this visitor only
+fox.sendMagicLink(email, "https://app.example/callback", pkce.challenge)
+
+// On https://app.example/callback, in the same visitor's session:
+val back = fox.handleMagicLinkRedirect(currentUrl, visitorSession["magic_verifier"])
+// or with the code from the email:
+val result = fox.signInWithMagicLinkCode(email, "482913", visitorSession["magic_verifier"])
+```
+
+| Code | Meaning |
+|---|---|
+| `link_other_browser` (400) | The link is good, but this client did not ask for it. Nobody is signed in and the link stays usable: ask the user to open it where they asked for it, or to enter the six-digit code there |
+| `magic_link_not_started` (0) | `signInWithMagicLinkCode` without a verifier: no link was asked for here in the last 15 minutes. Nothing was sent; send a new link |
+| `invalid_link` (400) | The link was used, has expired or is wrong |
+| `invalid_code` | Wrong six-digit code |
+| `too_many_wrong_codes` | Wait `retryAfter` seconds; the link itself keeps working |
 
 ### Linked social accounts
 
@@ -605,8 +650,9 @@ and store nothing. Errors: `field_not_editable`, `missing_field`, `invalid_field
 
 ## Session storage
 
-By default the session (refresh token, access token and user) is kept in memory only — it is
-lost when the process exits. Pass your own `SessionStorage` to persist it securely:
+By default the session (refresh token, access token and user) and the verifier of a magic link are
+kept in memory only — they are lost when the process exits. Pass your own `SessionStorage` to
+persist them securely:
 
 ```kotlin
 interface SessionStorage {
@@ -670,12 +716,12 @@ try {
 }
 ```
 
-`FoxLoginErrorCodes` names the identifier codes: `STRONG_FACTOR_REQUIRED` (403,
-`details["factors"]`), `LINK_STALE` (410), `REQUIREMENTS_PENDING` (403), `IDENTIFIER_TAKEN`,
+`FoxLoginErrorCodes` names the identifier and magic-link codes: `STRONG_FACTOR_REQUIRED` (403,
+`details["factors"]`), `LINK_STALE` (410), `LINK_OTHER_BROWSER` (400), `MAGIC_LINK_NOT_STARTED`
+(0, checked before sending), `REQUIREMENTS_PENDING` (403), `IDENTIFIER_TAKEN`,
 `IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER` (409),
 `IDENTIFIERS_FROZEN` (423), `LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER` (400), `PLAN_LIMIT`
-(402), `CUSTOM_FIELD_NOT_DELETABLE` (422), `INVALID_PHONE`,
-`INVALID_USERNAME`.
+(402), `CUSTOM_FIELD_NOT_DELETABLE` (422), `INVALID_PHONE`, `INVALID_USERNAME`.
 
 ## Region
 
@@ -796,7 +842,7 @@ TokenVerifier.requireFreshAuth(claims, maxAgeSeconds = 300, mfa = true) // throw
 
 A separate artifact. `foxlogin-kotlin` itself has no Ktor dependency, so Android apps and other
 JVM code that do not run a Ktor server never compile or ship any of it. Built locally with
-`mvn -f pom-modules.xml install`, the coordinates are `app.foxlogin:foxlogin-ktor:1.12.0`;
+`mvn -f pom-modules.xml install`, the coordinates are `app.foxlogin:foxlogin-ktor:1.12.1`;
 the application brings Ktor 3 (`io.ktor:ktor-server-auth`).
 
 ```kotlin

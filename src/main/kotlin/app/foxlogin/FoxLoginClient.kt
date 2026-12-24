@@ -21,6 +21,7 @@ import app.foxlogin.frontend.invitations.lookupInvitation
 import app.foxlogin.frontend.magiclink.handleMagicLinkRedirect
 import app.foxlogin.frontend.magiclink.sendMagicLink
 import app.foxlogin.frontend.magiclink.signInWithMagicLink
+import app.foxlogin.frontend.magiclink.signInWithMagicLinkCode
 import app.foxlogin.frontend.mfa.disableTotp
 import app.foxlogin.frontend.mfa.enableSmsMfa
 import app.foxlogin.frontend.mfa.enableTotp
@@ -77,9 +78,9 @@ public fun regionFromPublishableKey(key: String): String = keyRegion(key)
  * call [FoxLoginClient.completeGoogleSignUp].
  *
  * When you passed a `state` to [FoxLoginClient.googleSignInUrl], pass the same value as
- * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`. A magic
- * link ([GoogleRedirect.magicToken]) is not checked: it may be opened on another device than the
- * one that asked for it.
+ * [expectedState]: a different `state` throws [FoxLoginError] with code `invalid_state`. The state
+ * of a magic link ([GoogleRedirect.magicToken]) is not compared: the link is bound to the client
+ * that asked for it by its PKCE verifier.
  */
 public fun parseGoogleRedirect(url: String, expectedState: String? = null): GoogleRedirect? =
     socialParseGoogleRedirect(url, expectedState)
@@ -147,12 +148,13 @@ public class FoxLoginClient(
 
     /**
      * Call with the full URL a social sign-in or a magic link returned to. Returns `null` when
-     * [url] is not a Fox Login return; otherwise signs in with a magic link (no state check) or
+     * [url] is not a Fox Login return; otherwise signs in with a magic link (with the verifier
+     * [sendMagicLink] kept; `link_other_browser` when this client did not ask for the link) or
      * exchanges `fox_code` at the user's region ([RedirectResult.Completed]), or, for a new user,
      * asks first ([RedirectResult.CountryRequired], [RedirectResult.ProfileRequired]; then call
      * [completeGoogleSignUp]). `fox_error` throws [FoxLoginError] with that code (not retryable
-     * for `access_denied` and `email_not_verified`); a `state` other than [expectedState] throws
-     * `invalid_state`.
+     * for `access_denied` and `email_not_verified`); a `state` of a social return other than
+     * [expectedState] throws `invalid_state`.
      */
     public suspend fun handleRedirect(url: String, expectedState: String? = null): RedirectResult? =
         core.handleMagicLinkRedirect(url) ?: core.socialHandleRedirect(url, expectedState)
@@ -303,13 +305,39 @@ public class FoxLoginClient(
     /**
      * Emails a sign-in link to [email]. [redirectUri] is the page or app link of yours the link
      * returns to, with `fox_magic` and `fox_region` in the query: [handleRedirect] signs in
-     * there. Always resolves to `link_sent`.
+     * there. Always resolves to `link_sent`. The link works once, for 15 minutes, and only with
+     * the PKCE verifier this call keeps in the client's [SessionStorage]; asking again keeps the
+     * verifier, so an earlier link still works. The email also carries a six-digit code for
+     * [signInWithMagicLinkCode].
      */
     public suspend fun sendMagicLink(email: String, redirectUri: String): StatusResult = core.sendMagicLink(email, redirectUri)
 
-    /** Signs in with the token of a magic link (`fox_magic`), at the region the link names (`fox_region`). */
+    /**
+     * [sendMagicLink] for an application that keeps the verifier itself (a web backend): sends
+     * [codeChallenge] ([createPkce]) and stores nothing. `null` lets the client make and keep it.
+     */
+    public suspend fun sendMagicLink(email: String, redirectUri: String, codeChallenge: String?): StatusResult =
+        core.sendMagicLink(email, redirectUri, codeChallenge)
+
+    /**
+     * Signs in with the token of a magic link (`fox_magic`), at the region the link names
+     * (`fox_region`), with the verifier [sendMagicLink] kept. Throws `link_other_browser` (400)
+     * when this client did not ask for the link: nobody is signed in and the link stays usable.
+     */
     public suspend fun signInWithMagicLink(token: String, region: String? = null): SignInResult =
         core.signInWithMagicLink(token, region)
+
+    /** [signInWithMagicLink] with the verifier the application kept (`null` uses the client's). */
+    public suspend fun signInWithMagicLink(token: String, region: String?, codeVerifier: String?): SignInResult =
+        core.signInWithMagicLink(token, region, codeVerifier)
+
+    /**
+     * For an email opened on another device: signs this client in with the six-digit [code] from
+     * the magic-link email, with the verifier [sendMagicLink] kept (or [codeVerifier]). Without a
+     * live verifier it throws `magic_link_not_started` (status 0) and sends nothing.
+     */
+    public suspend fun signInWithMagicLinkCode(email: String, code: String, codeVerifier: String? = null): SignInResult =
+        core.signInWithMagicLinkCode(email, code, codeVerifier)
 
     // ---- Passkeys (app.foxlogin.frontend.passkeys) ----
 
@@ -444,7 +472,10 @@ public class FoxLoginClient(
         core.hostedSignOutUrl(redirectUri, state, locale)
 
     public companion object {
-        /** A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages. */
+        /**
+         * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages
+         * and for magic links whose verifier the application keeps itself.
+         */
         @JvmStatic
         public fun createPkce(): Pkce = hostedCreatePkce()
     }

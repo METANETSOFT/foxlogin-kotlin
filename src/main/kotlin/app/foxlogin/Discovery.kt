@@ -126,6 +126,7 @@ internal val BUILT_IN_OPERATIONS: Map<String, DiscoveryOperation> =
         op("client.invitations.lookup", "POST", "/v1/client/invitations/lookup", "region"),
         op("client.invitations.accept", "POST", "/v1/client/invitations/accept", "region"),
         op("client.sign_in.magic_link", "POST", "/v1/client/sign_in/magic_link", "region"),
+        op("client.sign_in.magic_link.code", "POST", "/v1/client/sign_in/magic_link/code", "region"),
         op("client.sign_in.magic_link.verify", "POST", "/v1/client/sign_in/magic_link/verify", "region"),
         op("client.sign_in.mfa.sms", "POST", "/v1/client/sign_in/mfa/sms", "region"),
         op("client.mfa.sms.setup", "POST", "/v1/client/mfa/sms/setup", "region"),

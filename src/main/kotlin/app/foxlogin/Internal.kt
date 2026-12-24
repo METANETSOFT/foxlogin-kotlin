@@ -7,6 +7,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.Base64
 
 // Helpers shared by the frontend core and its feature packages. Internal: not part of the API.
 
@@ -26,6 +28,11 @@ internal fun keyRegion(key: String): String {
             )
     return match.groupValues[1]
 }
+
+/** The PKCE S256 challenge of a verifier: base64url (no padding) of its SHA-256. */
+internal fun s256(verifier: String): String =
+    Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
 
 internal fun toJsonElement(value: Any?): JsonElement =
     when (value) {
