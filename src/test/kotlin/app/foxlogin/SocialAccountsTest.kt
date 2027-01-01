@@ -84,7 +84,7 @@ class SocialAccountsTest {
             val fox = client()
             assertEquals(
                 RedirectResult.EmailCodeRequired("fxc_1", "eu"),
-                fox.handleRedirect("myapp://auth?fox_status=email_code_required&fox_ticket=fxc_1&fox_region=eu"),
+                fox.handleRedirect("myapp://auth?fox_status=email_code_required&fox_ticket=fxc_1&fox_region=eu&state=s1", "s1"),
             )
             assertEquals(
                 RedirectResult.SocialLinkReady("fxc_2", "tr"),

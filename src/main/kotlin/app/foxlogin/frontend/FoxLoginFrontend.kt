@@ -172,6 +172,9 @@ public open class FoxLoginFrontend(
     internal val storageKey: String = "foxlogin:${publishableKey.take(24)}"
 
     /** One magic-link request at a time looks up or makes the stored verifier. */
+    /** A social sign-in (or link) this client started: in memory, as the URL builders do not suspend. */
+    @Volatile
+    internal var socialPending: SocialPending? = null
     internal val magicLock = Mutex()
 
     private val loadLock = Mutex()
@@ -1295,4 +1298,9 @@ public open class FoxLoginFrontend(
         val body = buildJsonObject { put("token", token); put("password", password) }.toString()
         return completeSignIn("client.password_reset.link.confirm", body, hostOfToken(token, "prt"))
     }
+}
+/** State and verifier of a started social sign-in; a link has no verifier. */
+internal class SocialPending(val state: String, val verifier: String?, val at: Long = System.currentTimeMillis()) {
+    /** Kept 15 minutes after the last start. */
+    val isLive: Boolean get() = System.currentTimeMillis() - at < 15 * 60_000
 }

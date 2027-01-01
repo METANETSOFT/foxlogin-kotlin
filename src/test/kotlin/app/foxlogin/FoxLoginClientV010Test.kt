@@ -307,8 +307,8 @@ class FoxLoginClientV010Test {
 
             assertEquals(
                 "https://eu.auth.foxlogin.app/v1/oauth/github/start?publishable_key=pk_live_eu_x" +
-                    "&redirect_uri=myapp%3A%2F%2Fauth&state=s1",
-                fox.oauthSignInUrl(provider = "github", redirectUri = "myapp://auth", state = "s1"),
+                    "&redirect_uri=myapp%3A%2F%2Fauth&state=s1&code_challenge=c1&code_challenge_method=S256",
+                fox.oauthSignInUrl(provider = "github", redirectUri = "myapp://auth", state = "s1", codeChallenge = "c1"),
             )
             assertTrue(fox.oauthSignInUrl("apple", "myapp://auth").contains("/v1/oauth/apple/start?"))
             val badProvider = assertFailsWith<FoxLoginError> { fox.oauthSignInUrl("facebook", "myapp://auth") }
@@ -335,19 +335,19 @@ class FoxLoginClientV010Test {
             assertEquals("access_denied", denied.code)
             assertEquals("The sign-in did not finish (access_denied).", denied.message)
             assertFalse(denied.retryable)
-            assertFalse(assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_error=email_not_verified") }.retryable)
-            assertTrue(assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_error=server_error") }.retryable)
+            assertFalse(assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_error=email_not_verified&state=s1", "s1") }.retryable)
+            assertTrue(assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_error=server_error&state=s1", "s1") }.retryable)
 
             val wrongState = assertFailsWith<FoxLoginError> { fox.handleRedirect("myapp://auth?fox_code=fx1&state=other", "s1") }
             assertEquals("invalid_state", wrongState.code)
 
             assertEquals(
                 RedirectResult.CountryRequired("fxc_1"),
-                fox.handleRedirect("myapp://auth?fox_status=country_required&fox_ticket=fxc_1"),
+                fox.handleRedirect("myapp://auth?fox_status=country_required&fox_ticket=fxc_1&state=s1", "s1"),
             )
             assertEquals(
                 RedirectResult.ProfileRequired("fxc_2", listOf("username", "phone"), "TR"),
-                fox.handleRedirect("myapp://auth?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=TR"),
+                fox.handleRedirect("myapp://auth?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=TR&state=s1", "s1"),
             )
 
             val gh = fox.handleRedirect("myapp://auth?fox_code=fx9&state=s1&fox_region=tr", "s1") as RedirectResult.Completed

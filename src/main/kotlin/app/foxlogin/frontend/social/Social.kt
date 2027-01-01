@@ -9,6 +9,9 @@ import app.foxlogin.SocialAccountList
 import app.foxlogin.SocialEmailCodeSent
 import app.foxlogin.SocialLinkStart
 import app.foxlogin.frontend.FoxLoginFrontend
+import app.foxlogin.frontend.SocialPending
+import app.foxlogin.frontend.hosted.createPkce
+import app.foxlogin.s256
 import app.foxlogin.normalizePhone
 import app.foxlogin.toJsonElement
 import app.foxlogin.json
@@ -88,8 +91,8 @@ public fun parseGoogleRedirect(url: String, expectedState: String? = null): Goog
  * itself (its own, or the application's own when set up in the dashboard), so the URL is the
  * same in both modes. Read the return with [handleRedirect].
  */
-public fun FoxLoginFrontend.googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null): String =
-    oauthSignInUrl("google", redirectUri, state, country)
+public fun FoxLoginFrontend.googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null, codeChallenge: String? = null): String =
+    oauthSignInUrl("google", redirectUri, state, country, codeChallenge)
 
 /**
  * The URL that starts sign-in with [provider] (`google`, `microsoft`, `github` or `apple`); open
@@ -97,7 +100,7 @@ public fun FoxLoginFrontend.googleSignInUrl(redirectUri: String, state: String? 
  * provider: [handleRedirect] (or [parseGoogleRedirect]). Any other provider throws
  * [FoxLoginError] `invalid_provider` (status 0, `details["field"] = "provider"`).
  */
-public fun FoxLoginFrontend.oauthSignInUrl(provider: String, redirectUri: String, state: String? = null, country: String? = null): String {
+public fun FoxLoginFrontend.oauthSignInUrl(provider: String, redirectUri: String, state: String? = null, country: String? = null, codeChallenge: String? = null): String {
     if (provider !in SOCIAL_PROVIDERS) {
         throw FoxLoginError(
             status = 0,
@@ -111,7 +114,26 @@ public fun FoxLoginFrontend.oauthSignInUrl(provider: String, redirectUri: String
         urlNow(doc, "oauth.start", mapOf("provider" to provider)).toHttpUrl().newBuilder()
             .addQueryParameter("publishable_key", key)
             .addQueryParameter("redirect_uri", redirectUri)
-    if (!state.isNullOrEmpty()) url.addQueryParameter("state", state)
+    // state and PKCE are mandatory. Without codeChallenge the SDK makes both (or uses your state),
+    // keeps them 15 minutes and reuses a live pair, so one URL per provider button stays valid.
+    var sentState = state?.takeIf { it.isNotEmpty() }
+    var challenge = codeChallenge
+    if (challenge == null) {
+        synchronized(this) {
+            val kept = socialPending?.takeIf { it.isLive }
+            val value = sentState ?: kept?.state ?: createPkce().verifier
+            val verifier = kept?.verifier ?: createPkce().verifier
+            socialPending = SocialPending(value, verifier)
+            sentState = value
+            challenge = s256(verifier)
+        }
+    }
+    if (sentState == null) {
+        throw FoxLoginError(status = 0, code = "invalid_state", message = "Pass state together with codeChallenge.")
+    }
+    url.addQueryParameter("state", sentState)
+    url.addQueryParameter("code_challenge", challenge)
+    url.addQueryParameter("code_challenge_method", "S256")
     if (!country.isNullOrEmpty()) url.addQueryParameter("country", country)
     return url.build().toString()
 }
@@ -129,9 +151,17 @@ public fun FoxLoginFrontend.oauthSignInUrl(provider: String, redirectUri: String
  * `email_not_verified` and `social_account_in_use`); a `state` other than [expectedState] throws
  * `invalid_state`.
  */
-public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: String? = null): RedirectResult? {
-    val r = parseGoogleRedirect(url, expectedState) ?: return null
-    if (r.magicToken != null) return null
+public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: String? = null, codeVerifier: String? = null): RedirectResult? {
+    // Read without a state first: a sign-in link carries none and is not handled here.
+    val parsed = parseGoogleRedirect(url) ?: return null
+    if (parsed.magicToken != null) return null
+    val expected = expectedState ?: socialPending?.takeIf { it.isLive }?.state
+    val r = parseGoogleRedirect(url, expected) ?: return null
+    // A provider's own error is reported as it is, and a ready account link needs the signed-in
+    // user who started it; nothing else passes without a state.
+    if (expected == null && r.error == null && !r.socialLinkReady) {
+        throw FoxLoginError(status = 400, code = "invalid_state", message = "The sign-in did not start in this app. Start again.")
+    }
     r.error?.let { err ->
         throw FoxLoginError(
             status = 400,
@@ -145,7 +175,7 @@ public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: S
     if (r.profileRequired) return RedirectResult.ProfileRequired(r.ticket ?: "", r.fields, r.country)
     if (r.countryRequired) return RedirectResult.CountryRequired(r.ticket ?: "")
     val code = r.code?.takeIf { it.isNotEmpty() } ?: return null
-    return RedirectResult.Completed(exchangeGoogleCode(code, r.region))
+    return RedirectResult.Completed(exchangeGoogleCode(code, r.region, codeVerifier))
 }
 
 /**
@@ -153,10 +183,17 @@ public suspend fun FoxLoginFrontend.handleRedirect(url: String, expectedState: S
  * [GoogleRedirect.region] (`fox_region`) as [region]: the code is exchanged at the region that
  * issued it, which may not be the entry one.
  */
-public suspend fun FoxLoginFrontend.exchangeGoogleCode(code: String, region: String? = null): SignInResult {
-    val body = buildJsonObject { put("code", code) }.toString()
+public suspend fun FoxLoginFrontend.exchangeGoogleCode(code: String, region: String? = null, codeVerifier: String? = null): SignInResult {
+    val verifier = codeVerifier ?: socialPending?.takeIf { it.isLive }?.verifier
+    val body =
+        buildJsonObject {
+            put("code", code)
+            if (verifier != null) put("code_verifier", verifier)
+        }.toString()
     val host = if (region.isNullOrEmpty()) null else hostOf(region)
-    return completeSignIn("client.oauth.token", body, host)
+    val result = completeSignIn("client.oauth.token", body, host)
+    if (codeVerifier == null) socialPending = null
+    return result
 }
 
 /**
@@ -352,12 +389,16 @@ public suspend fun FoxLoginFrontend.listSocialAccounts(): List<SocialAccount> =
  * `apple_native_only` (422), `redirect_uri_not_allowed` (400), `reauthentication_required` (403).
  */
 public suspend fun FoxLoginFrontend.startSocialLink(provider: String, redirectUri: String, state: String? = null): SocialLinkStart {
+    // Kept so that handleRedirect accepts the return; a link has no verifier.
+    val sentState = state?.takeIf { it.isNotEmpty() } ?: createPkce().verifier
     val body =
         buildJsonObject {
             put("redirect_uri", redirectUri)
-            if (!state.isNullOrEmpty()) put("state", state)
+            put("state", sentState)
         }.toString()
-    return authed("client.social_accounts.start", body, params = mapOf("provider" to provider)) { json.decodeFromString<SocialLinkStart>(it) }
+    val start = authed("client.social_accounts.start", body, params = mapOf("provider" to provider)) { json.decodeFromString<SocialLinkStart>(it) }
+    socialPending = SocialPending(sentState, null)
+    return start
 }
 
 /**
