@@ -103,6 +103,11 @@ existing code and Java callers); import them by name rather than together with a
 naming, `FoxLoginServer`; also for `setLabels`, owner identifier management and `links.verify`). The model types (`User`, `SignInResult`, `FoxLoginError`, ...) stay in
 `app.foxlogin`.
 
+`state` and PKCE are mandatory. The SDK makes and keeps them in memory, which suits one user per
+client. A server keeps them per visitor: `val pkce = createPkce()`, pass `state` and
+`codeChallenge = pkce.challenge` to the URL, then `expectedState` and `codeVerifier = pkce.verifier`
+to `handleRedirect`.
+
 ## Quick start
 
 ```kotlin

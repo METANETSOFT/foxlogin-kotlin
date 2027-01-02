@@ -134,8 +134,8 @@ public class FoxLoginClient(
      * [redirectUri] must be one of the application's redirect URLs. Read the return with
      * [handleRedirect] (or [parseGoogleRedirect]).
      */
-    public fun googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null): String =
-        core.googleSignInUrl(redirectUri, state, country)
+    public fun googleSignInUrl(redirectUri: String, state: String? = null, country: String? = null, codeChallenge: String? = null): String =
+        core.googleSignInUrl(redirectUri, state, country, codeChallenge)
 
     /**
      * The URL that starts sign-in with [provider] (`google`, `microsoft`, `github` or `apple`);
@@ -143,8 +143,8 @@ public class FoxLoginClient(
      * every provider: [handleRedirect] (or [parseGoogleRedirect]). Any other provider throws
      * [FoxLoginError] `invalid_provider` (status 0, `details["field"] = "provider"`).
      */
-    public fun oauthSignInUrl(provider: String, redirectUri: String, state: String? = null, country: String? = null): String =
-        core.oauthSignInUrl(provider, redirectUri, state, country)
+    public fun oauthSignInUrl(provider: String, redirectUri: String, state: String? = null, country: String? = null, codeChallenge: String? = null): String =
+        core.oauthSignInUrl(provider, redirectUri, state, country, codeChallenge)
 
     /**
      * Call with the full URL a social sign-in or a magic link returned to. Returns `null` when
@@ -156,16 +156,16 @@ public class FoxLoginClient(
      * for `access_denied` and `email_not_verified`); a `state` of a social return other than
      * [expectedState] throws `invalid_state`.
      */
-    public suspend fun handleRedirect(url: String, expectedState: String? = null): RedirectResult? =
-        core.handleMagicLinkRedirect(url) ?: core.socialHandleRedirect(url, expectedState)
+    public suspend fun handleRedirect(url: String, expectedState: String? = null, codeVerifier: String? = null): RedirectResult? =
+        core.handleMagicLinkRedirect(url) ?: core.socialHandleRedirect(url, expectedState, codeVerifier)
 
     /**
      * Exchanges the `fox_code` from the Google sign-in return for a session, like [signIn].
      * Pass [GoogleRedirect.region] (`fox_region`) as [region]: the code is exchanged at the region
      * that issued it, which may not be the entry one.
      */
-    public suspend fun exchangeGoogleCode(code: String, region: String? = null): SignInResult =
-        core.exchangeGoogleCode(code, region)
+    public suspend fun exchangeGoogleCode(code: String, region: String? = null, codeVerifier: String? = null): SignInResult =
+        core.exchangeGoogleCode(code, region, codeVerifier)
 
     /**
      * New Google user ([GoogleRedirect.countryRequired] or [GoogleRedirect.profileRequired]):

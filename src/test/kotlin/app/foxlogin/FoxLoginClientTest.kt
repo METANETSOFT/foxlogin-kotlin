@@ -307,10 +307,10 @@ class FoxLoginClientTest {
             val eu = FoxLoginClient(publishableKey = "pk_live_eu_x")
             assertEquals(
                 "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x" +
-                    "&redirect_uri=myapp%3A%2F%2Fauth&state=s1&country=TR",
-                eu.googleSignInUrl(redirectUri = "myapp://auth", state = "s1", country = "TR"),
+                    "&redirect_uri=myapp%3A%2F%2Fauth&state=s1&code_challenge=c1&code_challenge_method=S256&country=TR",
+                eu.googleSignInUrl(redirectUri = "myapp://auth", state = "s1", country = "TR", codeChallenge = "c1"),
             )
-            assertTrue("state=" !in eu.googleSignInUrl(redirectUri = "myapp://auth"))
+            assertTrue("code_challenge_method=S256" in eu.googleSignInUrl(redirectUri = "myapp://auth"))
 
             assertNull(parseGoogleRedirect("myapp://auth"))
             val bad = assertFailsWith<FoxLoginError> { parseGoogleRedirect("myapp://auth?fox_code=fx1&state=other", expectedState = "s1") }

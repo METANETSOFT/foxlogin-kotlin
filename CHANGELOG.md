@@ -2,6 +2,17 @@
 
 All notable changes to the Fox Login Kotlin SDK are documented here.
 
+## Unreleased
+
+**Security: social sign-in checks `state` and uses PKCE** (fox-operations#4043, #3966).
+
+- `googleSignInUrl` / `oauthSignInUrl` always send `state` and an S256 `code_challenge`. The SDK
+  makes them (or takes your `state`), keeps them 15 minutes in memory, and `handleRedirect` checks
+  `state` and sends the verifier. `startSocialLink` keeps its `state` the same way.
+- **Behaviour change:** a provider return that cannot be checked throws `invalid_state`, also
+  after the app was restarted. To survive that, keep `state` and the verifier yourself
+  (`createPkce()`) and pass `codeChallenge`, then `expectedState` and `codeVerifier`.
+
 ## 1.12.1 — 24 December 2026
 
 **Magic-link sign-in works again.** In 1.12.0 and earlier `sendMagicLink` failed with
